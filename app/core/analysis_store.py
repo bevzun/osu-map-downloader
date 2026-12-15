@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from .beatmap_features import (
@@ -80,19 +81,24 @@ class AnalysisStore:
         self.path = path if path is not None else (data_dir() / "analysis_v2.sqlite")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        with self._connect() as conn:
+            conn.executescript(_SCHEMA)
+
+    @contextmanager
+    def _connect(self):
         with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.path), timeout=30.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
             try:
-                self._conn.execute("PRAGMA journal_mode=WAL;")
-            except sqlite3.Error:
-                pass
-            self._conn.executescript(_SCHEMA)
-            self._conn.commit()
+                yield conn
+                conn.commit()
+            finally:
+                conn.close()
 
     def close(self):
-        with self._lock:
-            self._conn.close()
+        # Connections are opened per-operation so no lingering Windows file handle stays locked.
+        pass
 
     def get(
         self,
@@ -102,8 +108,8 @@ class AnalysisStore:
         analyzer_version: str = ANALYZER_VERSION,
     ) -> dict | None:
         mods_str = canonical_mods_str(mods)[0] if mods != "NM" else "NM"
-        with self._lock:
-            cur = self._conn.execute(
+        with self._connect() as conn:
+            cur = conn.execute(
                 """
                 SELECT * FROM beatmap_features
                 WHERE difficulty_id = ? AND content_revision = ? AND mods = ? AND analyzer_version = ?
@@ -121,8 +127,8 @@ class AnalysisStore:
         analyzer_version: str = ANALYZER_VERSION,
     ) -> dict | None:
         mods_str = canonical_mods_str(mods)[0] if mods != "NM" else "NM"
-        with self._lock:
-            cur = self._conn.execute(
+        with self._connect() as conn:
+            cur = conn.execute(
                 """
                 SELECT * FROM beatmap_features
                 WHERE difficulty_id = ? AND mods = ? AND analyzer_version = ?
@@ -146,11 +152,11 @@ class AnalysisStore:
         mods_str = canonical_mods_str(mods)[0] if mods != "NM" else "NM"
         out: dict[int, dict] = {}
         chunk_size = 500
-        with self._lock:
+        with self._connect() as conn:
             for idx in range(0, len(ids), chunk_size):
                 chunk = ids[idx:idx + chunk_size]
                 placeholders = ",".join("?" for _ in chunk)
-                cur = self._conn.execute(
+                cur = conn.execute(
                     f"""
                     SELECT * FROM beatmap_features
                     WHERE difficulty_id IN ({placeholders})
@@ -169,8 +175,8 @@ class AnalysisStore:
         attrs = record.get("attributes") or {}
         now = float(record.get("updated_at") or time.time())
         clf = record.get("classifier")
-        with self._lock:
-            self._conn.execute(
+        with self._connect() as conn:
+            conn.execute(
                 """
                 INSERT INTO beatmap_features (
                     difficulty_id, content_revision, mods, analyzer_version,
@@ -210,7 +216,55 @@ class AnalysisStore:
                     now,
                 ),
             )
-            self._conn.commit()
+
+    def put_many(self, records: list[dict]) -> None:
+        if not records:
+            return
+        with self._connect() as conn:
+            for record in records:
+                attrs = record.get("attributes") or {}
+                now = float(record.get("updated_at") or time.time())
+                clf = record.get("classifier")
+                conn.execute(
+                    """
+                    INSERT INTO beatmap_features (
+                        difficulty_id, content_revision, mods, analyzer_version,
+                        set_id, stars, bpm_effective, ar_effective, cs_effective, od_effective, drain_time_s,
+                        features_json, patterns_json, attributes_json, classifier_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(difficulty_id, content_revision, mods, analyzer_version) DO UPDATE SET
+                        set_id = excluded.set_id,
+                        stars = excluded.stars,
+                        bpm_effective = excluded.bpm_effective,
+                        ar_effective = excluded.ar_effective,
+                        cs_effective = excluded.cs_effective,
+                        od_effective = excluded.od_effective,
+                        drain_time_s = excluded.drain_time_s,
+                        features_json = excluded.features_json,
+                        patterns_json = excluded.patterns_json,
+                        attributes_json = excluded.attributes_json,
+                        classifier_json = excluded.classifier_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        int(record["difficulty_id"]),
+                        str(record["content_revision"]),
+                        str(record["mods"]),
+                        str(record["analyzer_version"]),
+                        int(record.get("set_id") or 0),
+                        float(attrs.get("stars") or 0.0),
+                        float(attrs.get("bpm") or 0.0),
+                        float(attrs.get("ar") or 0.0),
+                        float(attrs.get("cs") or 0.0),
+                        float(attrs.get("od") or 0.0),
+                        float(attrs.get("drain_time_s") or 0.0),
+                        json.dumps(record.get("features") or {}, separators=(",", ":")),
+                        json.dumps(record.get("patterns") or {}, separators=(",", ":")),
+                        json.dumps(attrs, separators=(",", ":")),
+                        json.dumps(clf, separators=(",", ":")) if clf is not None else None,
+                        now,
+                    ),
+                )
 
     def query_candidates(
         self,
@@ -241,8 +295,8 @@ class AnalysisStore:
         params.append(int(limit))
         seen: set[int] = set()
         out: list[dict] = []
-        with self._lock:
-            cur = self._conn.execute(
+        with self._connect() as conn:
+            cur = conn.execute(
                 f"""
                 SELECT * FROM beatmap_features
                 WHERE {where}
@@ -260,15 +314,15 @@ class AnalysisStore:
         return out
 
     def stats(self, analyzer_version: str = ANALYZER_VERSION) -> dict:
-        with self._lock:
-            total_rows = int(self._conn.execute("SELECT COUNT(*) FROM beatmap_features").fetchone()[0])
+        with self._connect() as conn:
+            total_rows = int(conn.execute("SELECT COUNT(*) FROM beatmap_features").fetchone()[0])
             current_rows = int(
-                self._conn.execute(
+                conn.execute(
                     "SELECT COUNT(*) FROM beatmap_features WHERE analyzer_version = ?",
                     (str(analyzer_version),),
                 ).fetchone()[0]
             )
-            profiles = int(self._conn.execute("SELECT COUNT(*) FROM player_profiles").fetchone()[0])
+            profiles = int(conn.execute("SELECT COUNT(*) FROM player_profiles").fetchone()[0])
             return {
                 "total_rows": total_rows,
                 "current_version_rows": current_rows,
@@ -292,8 +346,8 @@ class AnalysisStore:
     ) -> dict:
         pid = profile_id or f"{source_kind}_{int(user_id or 0)}_{uuid.uuid4().hex[:8]}"
         now = time.time()
-        with self._lock:
-            self._conn.execute(
+        with self._connect() as conn:
+            conn.execute(
                 """
                 INSERT INTO player_profiles (
                     profile_id, name, user_id, source_kind, country, avatar,
@@ -323,7 +377,6 @@ class AnalysisStore:
                     json.dumps(summary, ensure_ascii=False, separators=(",", ":")),
                 ),
             )
-            self._conn.commit()
         return {
             "profile_id": pid,
             "name": str(name or "Player"),
@@ -338,8 +391,8 @@ class AnalysisStore:
         }
 
     def get_profile(self, profile_id: str) -> dict | None:
-        with self._lock:
-            cur = self._conn.execute(
+        with self._connect() as conn:
+            cur = conn.execute(
                 "SELECT * FROM player_profiles WHERE profile_id = ?",
                 (str(profile_id),),
             )
@@ -360,8 +413,8 @@ class AnalysisStore:
             }
 
     def list_profiles(self) -> list[dict]:
-        with self._lock:
-            cur = self._conn.execute(
+        with self._connect() as conn:
+            cur = conn.execute(
                 "SELECT profile_id, name, user_id, source_kind, country, avatar, saved_at, history_mode, played_diffs_json, summary_json FROM player_profiles ORDER BY saved_at DESC"
             )
             out: list[dict] = []
@@ -382,9 +435,8 @@ class AnalysisStore:
             return out
 
     def delete_profile(self, profile_id: str) -> bool:
-        with self._lock:
-            cur = self._conn.execute("DELETE FROM player_profiles WHERE profile_id = ?", (str(profile_id),))
-            self._conn.commit()
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM player_profiles WHERE profile_id = ?", (str(profile_id),))
             return cur.rowcount > 0
 
 

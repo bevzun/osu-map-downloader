@@ -363,5 +363,114 @@ class TestSimilarityAndProfiles(unittest.TestCase):
             store.close()
 
 
+class TestApiBaeIntegration(unittest.TestCase):
+    def setUp(self):
+        self._tmp = Path(tempfile.mkdtemp(prefix="osu_bae_api_"))
+        self._old_appdata = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = str(self._tmp)
+
+    def tearDown(self):
+        if self._old_appdata is None:
+            os.environ.pop("APPDATA", None)
+        else:
+            os.environ["APPDATA"] = self._old_appdata
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def test_set_details_bpm_ar_filter_and_profile_compare_api(self):
+        from core.collections import read_collection_db
+        from main import Api
+
+        songs = self._tmp / "Songs"
+        set_dir_1 = songs / "1100 Jump Song"
+        set_dir_2 = songs / "1200 Stream Song"
+        set_dir_1.mkdir(parents=True)
+        set_dir_2.mkdir(parents=True)
+
+        osu_jump = make_synthetic_osu(pattern="jump", beat_length=352.94, ar=8.8, count=36, bid=1101, sid=1100, title="Jump Song")
+        osu_stream = make_synthetic_osu(pattern="stream", beat_length=300.0, ar=9.6, count=48, bid=1201, sid=1200, title="Stream Song")
+        (set_dir_1 / "jump.osu").write_bytes(osu_jump)
+        (set_dir_2 / "stream.osu").write_bytes(osu_stream)
+
+        api = Api()
+        try:
+            api._settings.set(songs_dir=str(songs))
+            api._lib._set_data(
+                {
+                    1100: {
+                        "id": 1100, "artist": "Art", "title": "Jump Song", "creator": "Map",
+                        "status": "ranked", "video": False, "plays": 20, "full": True,
+                        "diffs": [{"id": 1101, "v": "Insane", "m": 0, "sr": 5.0, "len": 15, "p": 20}],
+                    },
+                    1200: {
+                        "id": 1200, "artist": "Art2", "title": "Stream Song", "creator": "Map2",
+                        "status": "ranked", "video": False, "plays": 10, "full": True,
+                        "diffs": [{"id": 1201, "v": "Expert", "m": 0, "sr": 5.3, "len": 15, "p": 10}],
+                    },
+                },
+                {"kind": "player", "name": "Tester", "user_id": 42},
+            )
+
+            # set_details attaches BAE v2 patterns & attributes cleanly while preserving PP
+            det1 = api.set_details(1100, mods=["NM"])
+            det2 = api.set_details(1200, mods=["NM"])
+            self.assertTrue(det1["ok"] and det2["ok"])
+            self.assertIn("pp", det1["diffs"][0])
+            self.assertIn("bae", det1["diffs"][0])
+            self.assertGreater(det1["diffs"][0]["bae"]["patterns"]["jumps"], 25)
+            self.assertGreater(det2["diffs"][0]["bae"]["patterns"]["streams"], 0)
+
+            # BPM/AR filtering in Library.query works via SQLite cache
+            q_hi_ar = api.query({"ar": [9.4, 10.5]})
+            self.assertEqual([it["id"] for it in q_hi_ar["items"]], [1200])
+
+            # Save profile & compare against a saved mentor profile with an extra map
+            saved = api.save_player_profile("Tester")
+            self.assertTrue(saved["ok"])
+            self.assertEqual(len(api.list_player_profiles()), 1)
+
+            # Add another analyzed map for mentor profile B (bid 1301)
+            set_dir_3 = songs / "1300 Mentor Map"
+            set_dir_3.mkdir(parents=True)
+            osu_mentor = make_synthetic_osu(pattern="jump", beat_length=333.333, ar=9.3, count=36, bid=1301, sid=1300, title="Mentor Map")
+            (set_dir_3 / "mentor.osu").write_bytes(osu_mentor)
+            from core.analysis_store import get_or_extract
+            get_or_extract(api._analysis_store, osu_mentor, difficulty_id=1301, set_id=1300, mods="NM")
+
+            prof_b = api._analysis_store.save_profile(
+                name="Mentor",
+                user_id=99,
+                played_diffs=[
+                    {"id": 1101, "set_id": 1100, "v": "Insane", "m": 0, "sr": 5.0, "p": 5, "title": "Jump Song", "artist": "Art"},
+                    {"id": 1301, "set_id": 1300, "v": "Extra", "m": 0, "sr": 5.2, "p": 35, "title": "Mentor Map", "artist": "Art3"},
+                ],
+                summary={},
+                profile_id="mentor_99",
+            )
+            cmp_res = api.compare_player_profiles("current", prof_b["profile_id"], mods="NM")
+            self.assertTrue(cmp_res["ok"])
+            self.assertEqual([r["difficulty_id"] for r in cmp_res["recommendations"]], [1301])
+
+            # Find similar maps
+            sim_res = api.find_similar_maps(1101, set_id=1100, mods="NM")
+            self.assertTrue(sim_res["ok"])
+            self.assertTrue(len(sim_res["items"]) >= 1)
+
+            # Create training collection directly in collection.db (with osu!.exe guard bypassed safely in test)
+            import core.collections as cols
+            orig_running = cols.is_osu_running
+            cols.is_osu_running = lambda: False
+            try:
+                api._settings.set(songs_dir=str(songs))
+                cres = api.create_training_collection("Training Jump", cmp_res["recommendations"], replace=True)
+                self.assertTrue(cres["ok"], cres)
+                _, db_cols = read_collection_db(self._tmp / "collection.db")
+                self.assertEqual(db_cols[0][0], "Training Jump")
+                self.assertEqual(len(db_cols[0][1]), 1)
+            finally:
+                cols.is_osu_running = orig_running
+        finally:
+            api._analysis_store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
