@@ -6,6 +6,15 @@ All notable changes to **osu! Map Downloader** are documented in this file.
 
 ---
 
+## [v0.4.3] — 2026-12-16
+
+### Fixed
+- **Silent non-blocking auto-updater (`apply_update.cmd`):**
+  - Fixed the updater hanging on a visible `find "<PID>"` console window by removing `DETACHED_PROCESS`, `tasklist | find`, and `timeout`, switching to silent `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` + `SW_HIDE` + `DEVNULL` stdio with retryable `move /Y` and clean self-deletion.
+  - Added a guaranteed exit watchdog (`os._exit(0)` after `2s`) in `install_update()` so the old `.exe` handle always releases promptly.
+
+---
+
 ## [v0.4.2] — 2026-12-16
 
 ### Improved (Low-End PC Performance)

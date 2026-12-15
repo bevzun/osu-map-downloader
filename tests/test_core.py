@@ -1406,7 +1406,7 @@ class TestUpdater(unittest.TestCase):
             self.assertEqual(u1.status()["state"], "error")
             self.assertEqual(u1.status()["error"], "hash_mismatch")
 
-            # 2. Valid ZIP stages exe, builds apply_update.cmd, invokes detached Popen and callback
+            # 2. Valid ZIP stages exe, builds apply_update.cmd, invokes silent Popen and callback
             u2 = updater.Updater()
             u2._info = dict(u1._info, sha256=good_sha)
             exit_called = []
@@ -1420,12 +1420,100 @@ class TestUpdater(unittest.TestCase):
             self.assertEqual(u2.status()["state"], "applying")
             self.assertEqual(exit_called, [True])
             m_popen.assert_called_once()
+            popen_kw = m_popen.call_args.kwargs
+            self.assertEqual(popen_kw.get("stdin"), updater.subprocess.DEVNULL)
+            self.assertEqual(popen_kw.get("stdout"), updater.subprocess.DEVNULL)
+            self.assertEqual(popen_kw.get("stderr"), updater.subprocess.DEVNULL)
+            if sys.platform == "win32":
+                cflags = popen_kw.get("creationflags", 0)
+                self.assertTrue(cflags & getattr(updater.subprocess, "CREATE_NO_WINDOW", 0))
+                self.assertFalse(cflags & getattr(updater.subprocess, "DETACHED_PROCESS", 0))
+                si = popen_kw.get("startupinfo")
+                self.assertIsNotNone(si)
+                self.assertEqual(si.wShowWindow, 0)
             cmd_path = data_path / "updates" / "apply_update.cmd"
             self.assertTrue(cmd_path.is_file())
             cmd_txt = cmd_path.read_text("utf-8")
             self.assertIn("move /Y", cmd_txt)
+            self.assertIn("Start-Sleep -Milliseconds 500", cmd_txt)
+            self.assertIn('start "" /D', cmd_txt)
+            self.assertNotIn("tasklist", cmd_txt)
+            self.assertNotIn("find ", cmd_txt)
+            self.assertNotIn("timeout ", cmd_txt)
             self.assertIn(str(target_exe), cmd_txt)
             self.assertTrue((data_path / "updates" / "staged" / "OsuMapDownloader.exe").is_file())
+
+    def test_apply_update_cmd_executes_without_hanging(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows batch script test")
+        import os
+        import subprocess
+        import threading
+        from core import updater
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / "app"
+            staged_dir = root / "staged"
+            app_dir.mkdir()
+            staged_dir.mkdir()
+
+            marker = app_dir / "relaunched.txt"
+            target_cmd = app_dir / "run_app.cmd"
+            target_cmd.write_text("@echo off\r\necho old\r\n", encoding="utf-8")
+            target_readme = app_dir / "README.txt"
+            target_readme.write_text("old readme", encoding="utf-8")
+
+            staged_cmd = staged_dir / "run_app.cmd"
+            staged_cmd.write_text(f'@echo off\r\necho ok>"{marker}"\r\nexit\r\n', encoding="utf-8")
+            staged_readme = staged_dir / "README.txt"
+            staged_readme.write_text("new readme v0.4.3", encoding="utf-8")
+
+            apply_cmd = root / "apply_update.cmd"
+            apply_cmd.write_text(
+                updater.build_apply_script(staged_cmd, target_cmd, [os.getpid()], staged_readme=staged_readme),
+                encoding="utf-8",
+            )
+
+            # Hold target_cmd open briefly so move /Y must retry cleanly, then release
+            lock_fh = open(target_cmd, "rb")
+            releaser = threading.Timer(0.6, lock_fh.close)
+            releaser.start()
+            try:
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 0
+                proc = subprocess.Popen(
+                    ["cmd.exe", "/c", str(apply_cmd)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    startupinfo=si,
+                    creationflags=(
+                        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    ),
+                    close_fds=True,
+                )
+                rc = proc.wait(timeout=8)
+                self.assertEqual(rc, 0)
+            finally:
+                releaser.cancel()
+                try:
+                    lock_fh.close()
+                except Exception:
+                    pass
+
+            for _ in range(30):
+                if marker.is_file() and not staged_dir.exists():
+                    break
+                time.sleep(0.1)
+
+            self.assertTrue(marker.is_file(), "Target app was not relaunched")
+            self.assertEqual(target_readme.read_text("utf-8"), "new readme v0.4.3")
+            self.assertFalse(staged_dir.exists())
+            self.assertFalse(apply_cmd.exists())
+            time.sleep(0.2)
 
     def test_dismiss_and_skip_version_banner_visibility(self):
         from core import updater

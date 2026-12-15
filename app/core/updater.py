@@ -240,34 +240,22 @@ def build_apply_script(
         "@echo off",
         "chcp 65001 >nul",
         "setlocal",
-    ]
-    for pid in pids:
-        if pid > 0:
-            lines.extend([
-                f"for /L %%i in (1,1,25) do (",
-                f'  tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul || goto :pid_done_{pid}',
-                "  timeout /t 1 /nobreak >nul",
-                ")",
-                f":pid_done_{pid}",
-            ])
-
-    lines.extend([
-        "set \"MOVED=0\"",
-        "for /L %%i in (1,1,15) do (",
+        'set "MOVED=0"',
+        "for /L %%i in (1,1,30) do (",
         f'  move /Y "{staged_exe}" "{target_exe}" >nul 2>&1 && (set "MOVED=1" & goto :moved_ok)',
-        "  timeout /t 1 /nobreak >nul",
+        '  powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Start-Sleep -Milliseconds 500" >nul 2>&1',
         ")",
         ":moved_ok",
         'if "%MOVED%"=="1" (',
-    ])
+    ]
     if staged_readme is not None:
         target_readme = target_exe.with_name("README.txt")
         lines.append(f'  if exist "{target_readme}" move /Y "{staged_readme}" "{target_readme}" >nul 2>&1')
     lines.extend([
-        f'  start "" "{target_exe}"',
+        f'  start "" /D "{target_exe.parent}" "{target_exe}"',
         ")",
         f'rmdir /S /Q "{staged_exe.parent}" >nul 2>&1',
-        'del /F /Q "%~f0" >nul 2>&1',
+        '(goto) 2>nul & del /F /Q "%~f0" >nul 2>&1',
     ])
     return "\r\n".join(lines) + "\r\n"
 
@@ -455,10 +443,22 @@ class Updater:
                 encoding="utf-8",
             )
 
-            flags = 0
+            popen_kwargs: dict = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "close_fds": True,
+            }
             if sys.platform == "win32":
-                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-            subprocess.Popen(["cmd.exe", "/c", str(cmd_path)], creationflags=flags, close_fds=True)
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 0
+                popen_kwargs["startupinfo"] = si
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+            subprocess.Popen(["cmd.exe", "/c", str(cmd_path)], **popen_kwargs)
 
             with self._lock:
                 self._state = "applying"

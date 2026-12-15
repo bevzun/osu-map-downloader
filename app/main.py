@@ -339,6 +339,8 @@ class Api:
                     self._window.destroy()
                 except Exception:
                     pass
+                time.sleep(2.0)
+                os._exit(0)
             threading.Thread(target=_exit, daemon=True).start()
 
         return self._updater.start_install(on_ready_to_exit=close_soon)
