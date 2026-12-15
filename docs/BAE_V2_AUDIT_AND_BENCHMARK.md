@@ -45,5 +45,38 @@ Branch: `feature/advanced-map-analysis`
 
 ---
 
-## 4. Benchmark Results (`legacy` vs `BAE v2`)
-*Pending execution of `tools/benchmark_bae.py` in Step 6.*
+## 4. Dependency & Packaging Size Impact
+- **Third-party runtime dependencies added:** **0** (`requirements.txt` remains `pywebview>=6.0`, `requests>=2.31`, `rosu-pp-py>=4.0`). Heavy ML runtimes (`tensorflow`, `torch`, `onnxruntime`, `scikit-learn`) were not bundled.
+- **Source & embedded web payload impact:** Embedded web bundle (`tools/build_web_bundle.py`) grew from `92.9 KB` (`v0.3.3`) to `112.8 KB` (`+19.9 KB` XOR-compressed single HTML for 3-language BAE v2 UI + modal).
+- **Local runtime storage:** `analysis_v2.sqlite` uses **~`2.41 KB` per cached `(diff, revision, mods, analyzer_version)` row** (`340.0 KB` for `141` maps).
+
+---
+
+## 5. Benchmark Results (`legacy` vs `BAE v2`)
+
+Measured via `tools/benchmark_bae.py` on `C:\Users\bevzu\AppData\Local\osu!\Songs` (`--limit 150`, deterministic stride across local song folders):
+
+| Metric | Value |
+|---|---|
+| Attempted `.osu` files | `150` |
+| Valid osu!standard maps benchmarked | **`141`** (`9` non-standard / short skipped) |
+| Star Rating span (NM) | `1.49★ – 10.12★` (median `4.96★`) |
+| Legacy `style_calc.analyze_osu_style` | `0.401 s` total · `2.85 ms` mean · `2.34 ms` median · `6.27 ms` p95 |
+| BAE v2 cold `extract_beatmap_features` (`NM`) | `0.528 s` total · `3.75 ms` mean · `3.12 ms` median · `8.01 ms` p95 |
+| BAE v2 mod pass (`DT` / `HR`, `n=47`) | `3.29 ms` mean · `3.02 ms` median per mod variant |
+| SQLite batch write (`141` rows) | `9.01 ms` total (`0.064 ms/map`) |
+| SQLite warm key lookup (`141/141` hits) | `52.56 ms` total (**`0.373 ms/map`** — `~8.4×` faster median vs cold extract) |
+| SQLite database size (`141` rows) | `340.0 KB` (`2.41 KB/map`) |
+
+### Structural Alignment & Divergence vs Legacy
+- Pearson correlation between BAE v2 unnormalized features and legacy `[aim, stream, tech]` shares on `n=141`:
+  - Legacy `aim` vs `jump_density`: **`r = 0.6906`**
+  - Legacy `stream` vs `stream_density + 0.45 * burst_density`: **`r = 0.6761`**
+  - Legacy `tech` vs `odd_snap_ratio + complex_slider_ratio`: **`r = 0.3012`** (expected divergence: legacy mixes low-AR reading & slider-factor strain penalties into a single normalized `%` triple, whereas BAE v2 separates objective pattern counts, snaps, slider complexity, and reading/AR independently).
+- Mean objective counts across sample (`n=141`): `179.0` jumps, `11.5` bursts, `5.2` streams per map.
+
+### Accuracy & Data Limitations
+1. **No ground-truth labeled accuracy claim:** The repository does not bundle a human-annotated beatmap tag dataset (e.g. EchoSu/OMDB labels), so classification "accuracy" against human consensus labels is **not** claimed. BAE v2 pattern counts and geometric features are deterministic objective measurements of timing gaps, circle-diameter spacing, turning angles, and `rosu-pp-py` strain distributions.
+2. **Incomplete osu! API history:** `OsuApi.most_played` returns playcounts only — without accuracy, rank/grade, miss count, mods used, or clear status. Consequently, "Demonstrated Skills" is inferred from the upper 20% star-rating/attribute slice of played maps and is always flagged in UI & JSON output (`skills_inferred_from_playcount: true`).
+3. **Optional classifier unbundled:** `beatmap_features.register_classifier()` provides an integration point for a future lightweight model (e.g. ONNX/linear weights), returning `None` by default.
+
