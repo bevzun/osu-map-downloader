@@ -18,7 +18,19 @@ from core.collections import collection_db_path, is_osu_running, read_collection
 from core.downloader import Downloader, DownloadState  # noqa: E402
 from core.library import Library, MetaCache, read_json_gz, write_json_gz  # noqa: E402
 from core.osu_api import ApiError, OsuApi  # noqa: E402
-from core.paths import APP_AUTHOR, APP_CHANGELOG_URL, APP_COPYRIGHT, APP_REPO_URL, APP_TITLE, APP_VERSION, data_dir, detect_songs_dir, is_compiled, resource_dir  # noqa: E402
+from core.paths import (  # noqa: E402
+    APP_AUTHOR,
+    APP_CHANGELOG_URL,
+    APP_CHANGELOG_URLS,
+    APP_COPYRIGHT,
+    APP_REPO_URL,
+    APP_TITLE,
+    APP_VERSION,
+    data_dir,
+    detect_songs_dir,
+    is_compiled,
+    resource_dir,
+)
 from core.pp_calc import PPCalculator  # noqa: E402
 from core.settings import Settings  # noqa: E402
 from core.songs import scan_have  # noqa: E402
@@ -98,6 +110,7 @@ class Api:
             "author": APP_AUTHOR,
             "repo_url": APP_REPO_URL,
             "changelog_url": APP_CHANGELOG_URL,
+            "changelog_urls": APP_CHANGELOG_URLS,
             "copyright": APP_COPYRIGHT,
             "lang": self._settings.get("lang", "uk") if self._settings.get("lang", "uk") in ("uk", "en", "ru") else "uk",
             "has_key": self._api_obj is not None,

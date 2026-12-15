@@ -1,0 +1,64 @@
+# Changelog
+
+Language: [Українська](CHANGELOG.md) · **English** · [Русский](CHANGELOG.ru.md)
+
+All notable changes to **osu! Map Downloader** are documented in this file.
+
+---
+
+## [v0.3.3] — 2026-12-15
+
+### Added
+- **Strict per-language update notifications and changelogs:**
+  - The floating update banner now displays release bullets **strictly in the selected app language** (`UA` / `EN` / `RU`), never falling back to another language or unlocalized summary text.
+  - Clicking **“What's new”** or **“Changelog”** opens the dedicated translated changelog for the active language: [`CHANGELOG.md`](CHANGELOG.md) (Ukrainian), [`CHANGELOG.en.md`](CHANGELOG.en.md) (English), or [`CHANGELOG.ru.md`](CHANGELOG.ru.md) (Russian).
+
+---
+
+## [v0.3.2] — 2026-12-15
+
+### Added
+- Added **Russian UI language (`RU`)** (Ukrainian `UA` remains the default) with accurate East Slavic pluralization (`сет / сета / сетов`).
+- Added `<!-- short-ru -->` release-note block support in the in-app updater toast.
+
+---
+
+## [v0.3.1] — 2026-12-15
+
+### Added
+- Dedicated full [`CHANGELOG.md`](CHANGELOG.md) history on GitHub + **“Changelog”** button under **Settings → About**.
+- Concise structured release bullets directly inside the floating update banner so you can review changes before clicking **“Update now”**.
+- Renamed the update banner button from “On GitHub” to **“What's new”**.
+
+---
+
+## [v0.3.0] — 2026-12-15
+
+### Added
+- **In-app update notifications & one-click self-updater:**
+  - Automatic `releases/latest` check on startup (can be disabled in Settings).
+  - **“Update now”**: downloads release archive with live progress bar, verifies **SHA-256**, atomically replaces `OsuMapDownloader.exe`, and restarts automatically.
+  - Opt-out controls: **“Skip this version”**, dismiss until next launch (`✕`), and manual **“Check for updates”**.
+
+---
+
+## [v0.2.0] — 2026-12-15
+
+### Added
+- **osu! collections (`collection.db`):**
+  - **“★ To collection”** modal to create or update collections (choose **only played / matching diffs** or all diffs in each set, plus merge or replace modes).
+  - **“Auto-add to osu! collection”** toggle to update `collection.db` automatically after downloads finish.
+  - Automatic `collection.db.bak` / `collection.db.orig.bak` backups and running `osu!.exe` detection.
+- **osu! mirror-first `.osu` policy:**
+  - `.osu` beatmap files for PP and style analysis are fetched from `osu.direct` first, falling back to `osu.ppy.sh` (`≤ 60 req/min`).
+
+---
+
+## [v0.1.0] — 2026-12-15
+
+### Added
+- Initial public Windows x64 release of **osu! Map Downloader** (compiled **Nuitka** binary with minified obfuscated web bundle, licensed *All Rights Reserved*).
+- Built-in **8,471** beatmapsets played by `bevzun` with zero API setup + load any osu! player's played maps using your personal osu! OAuth key (encrypted via Windows DPAPI).
+- Rich filters, **“Only played difficulties”** toggle, calibrated size estimation + HTTP `HEAD` refinement, multi-mirror downloading (`osu.direct → nerinyan → beatconnect → sayobot`).
+- Expandable beatmap cards with local PP calculator (`rosu-pp-py` for `95/98/99/100%`) and mod toggles (`NM/HD/HR/DT/EZ/HT/FL`).
+- Map style analyzer (`Aim / Streams / Technical / Hybrid`) and player playstyle badge next to username.

@@ -1049,6 +1049,9 @@ class TestBrandingAndWebBundle(unittest.TestCase):
 
         self.assertEqual(paths.APP_AUTHOR, "bevzun")
         self.assertEqual(paths.APP_REPO_URL, "https://github.com/bevzun/osu-map-downloader")
+        self.assertTrue(paths.APP_CHANGELOG_URLS["uk"].endswith("CHANGELOG.md"))
+        self.assertTrue(paths.APP_CHANGELOG_URLS["en"].endswith("CHANGELOG.en.md"))
+        self.assertTrue(paths.APP_CHANGELOG_URLS["ru"].endswith("CHANGELOG.ru.md"))
         self.assertIn("bevzun", paths.APP_COPYRIGHT)
         res = paths.resource_dir()
         self.assertTrue(res.is_dir())
@@ -1419,6 +1422,25 @@ class TestUpdater(unittest.TestCase):
         self.assertEqual(ch2["uk"], ["Колекції osu!: додано запис у collection.db", "Виправлено обрізання плашок"])
         self.assertEqual(ch2["en"], ["Added osu! collections support", "Fixed visual clipping bugs"])
         self.assertEqual(ch2["ru"], [])
+
+        three_lang_body = (
+            "## Що нового (v0.3.3)\n"
+            "- Український пункт змін\n"
+            "## Что нового (v0.3.3)\n"
+            "- Русский пункт изменений\n"
+            "### English Summary\n"
+            "- English changelog item\n"
+        )
+        ch3 = updater.extract_changes(three_lang_body)
+        self.assertEqual(ch3["uk"], ["Український пункт змін"])
+        self.assertEqual(ch3["ru"], ["Русский пункт изменений"])
+        self.assertEqual(ch3["en"], ["English changelog item"])
+
+        uk_only_body = "## Що нового\n- Тільки український опис\n"
+        ch4 = updater.extract_changes(uk_only_body)
+        self.assertEqual(ch4["uk"], ["Тільки український опис"])
+        self.assertEqual(ch4["en"], [])
+        self.assertEqual(ch4["ru"], [])
 
 
 if __name__ == "__main__":

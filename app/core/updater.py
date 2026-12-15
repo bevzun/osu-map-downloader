@@ -106,30 +106,36 @@ def extract_changes(body: str, max_items: int = 4) -> dict[str, list[str]]:
     if m_ru:
         ru_items = _bullets_from_block(m_ru.group(1), max_items)
 
-    if not uk_items or not en_items:
-        parts = re.split(r"(?im)^#{1,4}\s*english summary.*$", raw_body, maxsplit=1)
-        uk_part = parts[0]
-        en_part = parts[1] if len(parts) > 1 else ""
-
-        def top_bullets(section: str) -> list[str]:
-            out: list[str] = []
-            for ln in section.splitlines():
-                if not re.match(r"^[-*]\s+", ln):
-                    continue
-                low = ln.lower()
-                if "sha-256" in low or "virustotal" in low or ".zip" in low or ".exe`" in low:
-                    continue
-                c = _clean_short_item(ln)
-                if len(c) >= 6:
-                    out.append(c)
-                if len(out) >= max_items:
-                    break
-            return out
+    if not uk_items or not en_items or not ru_items:
+        stripped_body = re.sub(r"<!--.*?-->", "", raw_body, flags=re.S)
+        buckets: dict[str, list[str]] = {"uk": [], "en": [], "ru": []}
+        active = "uk"
+        for ln in stripped_body.splitlines():
+            hm = re.match(r"^#{1,4}\s+(.+?)\s*$", ln.strip())
+            if hm:
+                ht = hm.group(1).lower()
+                if re.search(r"english|what'?s new|\ben\b", ht):
+                    active = "en"
+                elif re.search(r"что нового|русск|\bru\b", ht):
+                    active = "ru"
+                elif re.search(r"що нового|українськ|\buk\b|\bua\b", ht):
+                    active = "uk"
+                continue
+            if not re.match(r"^[-*]\s+", ln):
+                continue
+            low = ln.lower()
+            if "sha-256" in low or "virustotal" in low or ".zip" in low or ".exe`" in low:
+                continue
+            c = _clean_short_item(ln)
+            if len(c) >= 6 and len(buckets[active]) < max_items:
+                buckets[active].append(c)
 
         if not uk_items:
-            uk_items = top_bullets(uk_part)
+            uk_items = buckets["uk"]
         if not en_items:
-            en_items = top_bullets(en_part)
+            en_items = buckets["en"]
+        if not ru_items:
+            ru_items = buckets["ru"]
 
     return {"uk": uk_items, "en": en_items, "ru": ru_items}
 

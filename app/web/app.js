@@ -44,6 +44,7 @@
     author: "",
     repoUrl: "",
     changelogUrl: "",
+    changelogUrls: {},
     copyright: "",
     hasKey: false,
     clientId: "",
@@ -209,7 +210,11 @@
     const repoBtn = $("#btnOpenRepo");
     if (repoBtn) repoBtn.classList.toggle("hidden", !state.repoUrl);
     const chBtn = $("#btnOpenChangelog");
-    if (chBtn) chBtn.classList.toggle("hidden", !state.changelogUrl);
+    if (chBtn) chBtn.classList.toggle("hidden", !currentChangelogUrl());
+  }
+
+  function currentChangelogUrl() {
+    return (state.changelogUrls && state.changelogUrls[state.lang]) || state.changelogUrl || state.repoUrl || "";
   }
 
   function applyI18n() {
@@ -1275,9 +1280,7 @@
     $("#updTitle").textContent = t("upd_title", { v: upd.version || "?" });
 
     const changesObj = upd.changes || {};
-    const bullets = Array.isArray(changesObj[state.lang]) && changesObj[state.lang].length
-      ? changesObj[state.lang]
-      : (Array.isArray(changesObj.uk) && changesObj.uk.length ? changesObj.uk : (changesObj.en || []));
+    const bullets = Array.isArray(changesObj[state.lang]) ? changesObj[state.lang] : [];
     const listEl = $("#updList");
     const sumEl = $("#updSummary");
     if (bullets && bullets.length) {
@@ -1292,7 +1295,7 @@
     } else {
       listEl.innerHTML = "";
       listEl.classList.add("hidden");
-      sumEl.textContent = upd.summary || t("upd_summary_fallback");
+      sumEl.textContent = t("upd_summary_fallback");
       sumEl.classList.remove("hidden");
     }
 
@@ -1833,7 +1836,8 @@
     });
 
     $("#btnOpenChangelog").addEventListener("click", () => {
-      if (state.changelogUrl) api().open_url(state.changelogUrl);
+      const url = currentChangelogUrl();
+      if (url) api().open_url(url);
     });
 
     // Updates UI & Settings controls
@@ -1877,7 +1881,7 @@
     });
 
     $("#btnUpdGitHub").addEventListener("click", () => {
-      const url = (state.updateStatus && state.updateStatus.url) || state.repoUrl;
+      const url = currentChangelogUrl() || (state.updateStatus && state.updateStatus.url) || state.repoUrl;
       if (url) api().open_url(url);
     });
 
@@ -1912,6 +1916,7 @@
     state.author = info.author || "";
     state.repoUrl = info.repo_url || "";
     state.changelogUrl = info.changelog_url || "";
+    state.changelogUrls = info.changelog_urls || {};
     state.copyright = info.copyright || "";
     state.hasKey = Boolean(info.has_key);
     state.clientId = info.client_id || "";
