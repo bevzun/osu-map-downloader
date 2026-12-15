@@ -21,6 +21,7 @@ _VER_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)")
 _SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
 _SHORT_UK_RE = re.compile(r"<!--\s*short-uk\s*-->(.*?)<!--\s*/short-uk\s*-->", re.S | re.I)
 _SHORT_EN_RE = re.compile(r"<!--\s*short-en\s*-->(.*?)<!--\s*/short-en\s*-->", re.S | re.I)
+_SHORT_RU_RE = re.compile(r"<!--\s*short-ru\s*-->(.*?)<!--\s*/short-ru\s*-->", re.S | re.I)
 
 
 def parse_version(tag: str) -> tuple[int, ...]:
@@ -93,13 +94,17 @@ def extract_changes(body: str, max_items: int = 4) -> dict[str, list[str]]:
     raw_body = str(body or "")
     uk_items: list[str] = []
     en_items: list[str] = []
+    ru_items: list[str] = []
 
     m_uk = _SHORT_UK_RE.search(raw_body)
     m_en = _SHORT_EN_RE.search(raw_body)
+    m_ru = _SHORT_RU_RE.search(raw_body)
     if m_uk:
         uk_items = _bullets_from_block(m_uk.group(1), max_items)
     if m_en:
         en_items = _bullets_from_block(m_en.group(1), max_items)
+    if m_ru:
+        ru_items = _bullets_from_block(m_ru.group(1), max_items)
 
     if not uk_items or not en_items:
         parts = re.split(r"(?im)^#{1,4}\s*english summary.*$", raw_body, maxsplit=1)
@@ -126,7 +131,7 @@ def extract_changes(body: str, max_items: int = 4) -> dict[str, list[str]]:
         if not en_items:
             en_items = top_bullets(en_part)
 
-    return {"uk": uk_items, "en": en_items}
+    return {"uk": uk_items, "en": en_items, "ru": ru_items}
 
 
 def extract_summary(body: str) -> str:
@@ -326,7 +331,7 @@ class Updater:
                 "tag": str(info.get("tag") or "") if info else "",
                 "url": str(info.get("url") or "") if info else "",
                 "summary": str(info.get("summary") or "") if info else "",
-                "changes": info.get("changes") if (info and isinstance(info.get("changes"), dict)) else {"uk": [], "en": []},
+                "changes": info.get("changes") if (info and isinstance(info.get("changes"), dict)) else {"uk": [], "en": [], "ru": []},
                 "asset_name": str(info.get("asset_name") or "") if info else "",
                 "asset_size": int(info.get("asset_size") or 0) if info else 0,
                 "can_install": bool(info and info.get("can_install")),

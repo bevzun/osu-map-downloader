@@ -1394,11 +1394,16 @@ class TestUpdater(unittest.TestCase):
             "- Added `osu! Collections` feature\n"
             "- Fixed UI visual bugs\n"
             "<!-- /short-en -->\n"
+            "<!-- short-ru -->\n"
+            "- Добавлен русский язык интерфейса\n"
+            "- Исправлены визуальные баги\n"
+            "<!-- /short-ru -->\n"
             "## Деталі\n- Довгий текст\n"
         )
         ch = updater.extract_changes(body_with_blocks)
         self.assertEqual(ch["uk"], ["Додано функцію Колекції osu!", "Виправлено візуальні баги"])
         self.assertEqual(ch["en"], ["Added osu! Collections feature", "Fixed UI visual bugs"])
+        self.assertEqual(ch["ru"], ["Добавлен русский язык интерфейса", "Исправлены визуальные баги"])
 
         fallback_body = (
             "## Що нового\n"
@@ -1413,6 +1418,7 @@ class TestUpdater(unittest.TestCase):
         ch2 = updater.extract_changes(fallback_body)
         self.assertEqual(ch2["uk"], ["Колекції osu!: додано запис у collection.db", "Виправлено обрізання плашок"])
         self.assertEqual(ch2["en"], ["Added osu! collections support", "Fixed visual clipping bugs"])
+        self.assertEqual(ch2["ru"], [])
 
 
 if __name__ == "__main__":

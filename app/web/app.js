@@ -92,7 +92,7 @@
   function pluralSets(n) {
     const forms = t("sets_word");
     if (!Array.isArray(forms)) return String(forms);
-    if (state.lang === "uk") {
+    if (state.lang === "uk" || state.lang === "ru") {
       const m10 = n % 10;
       const m100 = n % 100;
       if (m10 === 1 && m100 !== 11) return forms[0];
@@ -1907,7 +1907,7 @@
   async function boot() {
     wireEvents();
     const info = await api().init();
-    state.lang = info.lang || "uk";
+    state.lang = (window.I18N && window.I18N[info.lang]) ? info.lang : "uk";
     state.version = info.version || "";
     state.author = info.author || "";
     state.repoUrl = info.repo_url || "";

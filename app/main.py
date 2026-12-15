@@ -99,7 +99,7 @@ class Api:
             "repo_url": APP_REPO_URL,
             "changelog_url": APP_CHANGELOG_URL,
             "copyright": APP_COPYRIGHT,
-            "lang": self._settings.get("lang", "uk"),
+            "lang": self._settings.get("lang", "uk") if self._settings.get("lang", "uk") in ("uk", "en", "ru") else "uk",
             "has_key": self._api_obj is not None,
             "client_id": self._settings.get("client_id", ""),
             "songs_dir": d,
@@ -115,6 +115,8 @@ class Api:
         }
 
     def set_lang(self, lang):
+        if lang not in ("uk", "en", "ru"):
+            lang = "uk"
         self._settings.set(lang=lang)
 
     def save_filters(self, filters):
