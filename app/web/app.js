@@ -61,6 +61,12 @@
     wasDlRunning: false,
     dlRunning: false,
     dlPaused: false,
+    dlLogCollapsed: false,
+    listView: "todo",
+    srReqId: 0,
+    lastSrVersion: 0,
+    pendingSrBids: new Set(),
+    srRequeryTimer: null,
     pollTimer: null,
     queryTimer: null,
     logSig: "",
@@ -183,7 +189,7 @@
     return t("err_unknown", { d: detail || code });
   }
 
-  function showDlNotice(msg) {
+  function showDlNotice(msg, isOk = false) {
     let el = $("#sumErr");
     if (!el) {
       el = document.createElement("div");
@@ -192,6 +198,7 @@
       $(".sum-side").appendChild(el);
     }
     el.textContent = msg || "";
+    el.classList.toggle("sum-notice-ok", Boolean(isOk));
     el.classList.toggle("hidden", !msg);
   }
 
@@ -237,6 +244,11 @@
     renderFolderInfo();
     renderKeySection();
     renderSourceUI();
+    updateDownloadButton();
+    const toggleLogBtn = $("#btnDlToggleLog");
+    if (toggleLogBtn) {
+      toggleLogBtn.textContent = state.dlLogCollapsed ? t("dl_show_log") : t("dl_hide_log");
+    }
     if (state.lastQuery) {
       renderSummary(state.lastQuery);
       renderListHeadAndMore(state.lastQuery);
@@ -455,7 +467,8 @@
       min_plays: Math.max(0, parseInt($("#minPlays").value || "0", 10) || 0),
       search: $("#search").value || "",
       video: $("#optVideo").checked,
-      skip_have: $("#optSkipHave").checked,
+      skip_have: true,
+      view: state.listView || "todo",
       played_only: $("#optPlayedOnly").checked,
     };
   }
@@ -490,8 +503,25 @@
     $("#minPlays").value = String(cfg.min_plays ?? 0);
     $("#search").value = cfg.search ?? "";
     $("#optVideo").checked = cfg.video !== undefined ? Boolean(cfg.video) : true;
-    $("#optSkipHave").checked = cfg.skip_have !== undefined ? Boolean(cfg.skip_have) : true;
     $("#optPlayedOnly").checked = cfg.played_only !== undefined ? Boolean(cfg.played_only) : true;
+  }
+
+  function setListView(view) {
+    const next = view === "have" ? "have" : "todo";
+    if (state.listView === next) return;
+    state.listView = next;
+    $$("#listViewTabs button").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.view === next);
+    });
+    refreshQuery(true);
+  }
+
+  function updateDownloadButton() {
+    const btn = $("#btnDownload");
+    if (!btn) return;
+    const count = (state.lastQuery && state.lastQuery.count) || 0;
+    btn.disabled = count === 0;
+    btn.textContent = state.dlRunning ? ("+ " + t("dl_enqueue")) : ("⬇ " + t("download"));
   }
 
   function scheduleFilterChange(delay = 140) {
@@ -510,6 +540,86 @@
   // ---------------------------------------------------------------- query & list rendering
   const renderedItems = [];
 
+  function hasSrChangingMod(modsList) {
+    return Array.isArray(modsList) && modsList.some((m) => m !== "HD" && m !== "NM");
+  }
+
+  function applyModSrMap(srMap) {
+    if (!srMap || typeof srMap !== "object") return;
+    for (const it of renderedItems) {
+      for (const d of it.diffs || []) {
+        if (d.id != null && srMap[String(d.id)] != null) {
+          d.sr = Number(srMap[String(d.id)]);
+          d.sr_exact = true;
+        }
+      }
+    }
+    const modTag = state.mods.join("");
+    const [srLo, srHi] = srSlider ? srSlider.get() : [0, 10];
+    const hasSrFilter = srLo > 0 || srHi < 10;
+    const maxSr = srHi >= 10 ? Infinity : srHi;
+    let outOfRangeResolved = false;
+    $$("#list .diff-pill[data-bid]").forEach((pill) => {
+      const bidStr = pill.dataset.bid;
+      if (!bidStr || srMap[bidStr] == null) return;
+      const val = Number(srMap[bidStr]);
+      if (!Number.isFinite(val)) return;
+      if (hasSrFilter && (val < srLo || val > maxSr)) {
+        outOfRangeResolved = true;
+      }
+      const { bg, fg } = starColor(val);
+      pill.style.background = bg;
+      pill.style.color = fg;
+      pill.classList.remove("sr-pending");
+      const srSpan = $(".diff-sr", pill);
+      if (srSpan) srSpan.textContent = `${val.toFixed(2)}★`;
+      const baseSr = Number(pill.dataset.baseSr || val);
+      if (Math.abs(val - baseSr) >= 0.01 && modTag) {
+        pill.title = `${baseSr.toFixed(2)}★ → ${val.toFixed(2)}★ (${modTag})`;
+      }
+      state.pendingSrBids.delete(Number(bidStr));
+    });
+    if (outOfRangeResolved) {
+      clearTimeout(state.srRequeryTimer);
+      state.srRequeryTimer = setTimeout(() => {
+        refreshQuery(false);
+      }, 150);
+    }
+  }
+
+  async function requestVisibleModSr(itemsSubset, resetPending = true) {
+    const reqId = ++state.srReqId;
+    if (resetPending) state.pendingSrBids.clear();
+    if (!api() || typeof api().calc_visible_sr !== "function" || !hasSrChangingMod(state.mods)) {
+      if (!hasSrChangingMod(state.mods)) state.pendingSrBids.clear();
+      return;
+    }
+    const sourceItems = resetPending ? (itemsSubset || []) : renderedItems;
+    const payload = [];
+    for (const it of sourceItems) {
+      const need = [];
+      for (const d of it.diffs || []) {
+        if (d.id && d.sr_exact === false) {
+          need.push({ id: d.id, v: d.v || "" });
+          state.pendingSrBids.add(Number(d.id));
+        }
+      }
+      if (need.length) {
+        payload.push({ sid: it.id, diffs: need });
+      }
+    }
+    if (!payload.length) return;
+    try {
+      const res = await api().calc_visible_sr(payload, state.mods);
+      if (reqId !== state.srReqId) return;
+      if (res && res.values) {
+        applyModSrMap(res.values);
+      }
+    } catch (e) {
+      // Ignore transient calc errors
+    }
+  }
+
   async function refreshQuery(reset = true) {
     if (!api()) return;
     const f = getFilters();
@@ -527,6 +637,7 @@
     renderListHeadAndMore(res);
     renderSourceUI();
     rerenderListItems();
+    requestVisibleModSr(renderedItems, true);
     if (reset && state.expanded.size > 0) {
       for (const sid of state.expanded.keys()) {
         if (findItemById(sid)) loadSetDetails(sid);
@@ -541,28 +652,41 @@
     const res = await api().query(f, sort, state.shownCount, 60);
     state.lastQuery = res;
     state.totalSets = res.total_sets;
+    const newItems = res.items || [];
     const list = $("#list");
     const frag = document.createDocumentFragment();
-    for (const item of res.items || []) {
+    for (const item of newItems) {
       renderedItems.push(item);
       frag.appendChild(createMapRow(item));
     }
     list.appendChild(frag);
     state.shownCount = renderedItems.length;
     renderListHeadAndMore(res);
+    requestVisibleModSr(newItems, false);
   }
 
   function renderSummary(res) {
-    $("#sumCount").textContent = Number(res.count || 0).toLocaleString();
-    $("#sumWord").textContent = `${pluralSets(res.count || 0)} ${t("to_download")}`;
+    const count = Number(res.count || 0);
+    const have = Number(res.have || 0);
+    $("#sumCount").textContent = count.toLocaleString();
+    $("#sumWord").textContent = `${pluralSets(count)} ${t("to_download")}`;
 
-    const isApprox = res.count > 0 && res.size_exact < res.count;
+    const todoTabCnt = $("#tabTodoCount");
+    if (todoTabCnt) todoTabCnt.textContent = count.toLocaleString();
+    const haveTabCnt = $("#tabHaveCount");
+    if (haveTabCnt) haveTabCnt.textContent = have.toLocaleString();
+
+    const isApprox = count > 0 && res.size_exact < count;
     $("#sumSize").textContent = `${isApprox ? t("approx") + " " : ""}${formatBytes(res.size)}`;
-    $("#sumExact").textContent = res.count > 0 ? t("exact_note", { a: res.size_exact, b: res.count }) : "";
-    $("#sumHave").textContent = res.have > 0 ? `· ${t("already_have", { n: res.have })}` : "";
+    $("#sumExact").textContent = count > 0 ? t("exact_note", { a: res.size_exact, b: count }) : "";
+    const sumHaveBtn = $("#sumHave");
+    if (sumHaveBtn) {
+      sumHaveBtn.textContent = have > 0 ? `· ${t("already_have", { n: have })}` : "";
+      sumHaveBtn.classList.toggle("hidden", have <= 0);
+    }
     $("#sumBlocked").textContent = res.blocked > 0 ? `· ${t("unavailable", { n: res.blocked })}` : "";
 
-    $("#btnDownload").disabled = res.count === 0 || state.dlRunning;
+    updateDownloadButton();
     updateRefineButton();
     renderStyleStatus();
     renderBaeStatus();
@@ -598,6 +722,38 @@
         btn.textContent = t("bae_analyze");
       } else {
         btn.classList.add("hidden");
+      }
+    }
+
+    const notice = $("#sumBaeNotice");
+    const textEl = $("#sumBaeText");
+    const sumBtn = $("#btnSumAnalyzeBae");
+    if (notice && textEl && sumBtn) {
+      const todoSets = (res && res.bae_todo_unanalyzed_sets) || 0;
+      const baeActive = Boolean(res && res.bae_filter_active);
+      const running = Boolean(st && st.running);
+      if (!baeActive || (!running && todoSets <= 0)) {
+        notice.classList.add("hidden");
+      } else {
+        notice.classList.remove("hidden");
+        if (running) {
+          notice.classList.remove("warn");
+          textEl.textContent = t("bae_analyzing_found", { done: st.done || 0, total: st.total || 0, found: res.count || 0 });
+          sumBtn.textContent = t("stop");
+          sumBtn.className = "btn ghost small sum-bae-btn";
+        } else {
+          const isZero = (res.count || 0) === 0;
+          notice.classList.toggle("warn", isZero);
+          if (isZero) {
+            textEl.textContent = (res.have || 0) > 0
+              ? t("bae_todo_zero_have", { n: todoSets })
+              : t("bae_todo_zero_none", { n: todoSets });
+          } else {
+            textEl.textContent = t("bae_todo_partial", { n: todoSets });
+          }
+          sumBtn.textContent = t("bae_analyze_new");
+          sumBtn.className = isZero ? "btn primary small sum-bae-btn" : "btn ghost small sum-bae-btn";
+        }
       }
     }
   }
@@ -652,13 +808,14 @@
   }
 
   function renderListHeadAndMore(res) {
-    if (!res || res.matched === 0) {
-      $("#listInfo").textContent = t("empty");
+    const viewTotal = res && res.view_total != null ? res.view_total : ((res && res.matched) || 0);
+    if (!res || viewTotal === 0) {
+      $("#listInfo").textContent = state.listView === "have" ? t("empty_have") : t("empty");
       $("#btnMore").classList.add("hidden");
       return;
     }
-    $("#listInfo").textContent = t("showing", { a: state.shownCount, b: res.matched });
-    $("#btnMore").classList.toggle("hidden", state.shownCount >= res.matched);
+    $("#listInfo").textContent = t("showing", { a: state.shownCount, b: viewTotal });
+    $("#btnMore").classList.toggle("hidden", state.shownCount >= viewTotal);
   }
 
   function rerenderListItems() {
@@ -670,7 +827,9 @@
       const hasStyleFilter = $$("#styleChips .chip.on").length > 0;
       const baeFilter = hasBaeFilter();
       const res = state.lastQuery;
-      if (hasStyleFilter && res && (res.style_unanalyzed_diffs || 0) > 0) {
+      if (state.listView === "have") {
+        empty.textContent = t("empty_have");
+      } else if (hasStyleFilter && res && (res.style_unanalyzed_diffs || 0) > 0) {
         const msg = document.createElement("div");
         msg.textContent = t("style_empty_hint", { a: res.style_analyzed || 0, b: res.style_eligible || 0 });
         empty.appendChild(msg);
@@ -686,7 +845,7 @@
           });
           empty.appendChild(actBtn);
         }
-      } else if (baeFilter && res && (res.bae_unanalyzed_diffs || 0) > 0) {
+      } else if (baeFilter && res && (res.bae_todo_unanalyzed_sets || 0) > 0) {
         const msg = document.createElement("div");
         msg.textContent = t("bae_empty_hint", { a: res.bae_analyzed || 0, b: res.bae_eligible || 0 });
         empty.appendChild(msg);
@@ -697,7 +856,7 @@
           actBtn.className = "btn primary small empty-action";
           actBtn.textContent = t("bae_analyze");
           actBtn.addEventListener("click", async () => {
-            await api().analyze_bae(getFilters(), state.mods.length ? state.mods.join("") : "NM", 200);
+            await api().analyze_bae(getFilters(), state.mods.length ? state.mods.join("") : "NM", 0, true, true);
             await pollStatus();
           });
           empty.appendChild(actBtn);
@@ -1125,7 +1284,13 @@
     diffs.className = "diffs" + (isExpanded ? " hidden" : "");
     for (const d of item.diffs || []) {
       const pill = document.createElement("span");
-      pill.className = "diff-pill" + (d.ok ? "" : " dim");
+      pill.className = "diff-pill" + (d.ok ? "" : " dim") + (d.sr_exact === false ? " sr-pending" : "");
+      pill.dataset.bid = String(d.id || "");
+      const baseSr = d.base_sr != null ? d.base_sr : d.sr;
+      pill.dataset.baseSr = String(baseSr);
+      if (d.sr_exact !== false && Math.abs(Number(d.sr) - Number(baseSr)) >= 0.01 && state.mods.length) {
+        pill.title = `${Number(baseSr).toFixed(2)}★ → ${Number(d.sr).toFixed(2)}★ (${state.mods.join("")})`;
+      }
       const { bg, fg } = starColor(d.sr);
       pill.style.background = bg;
       pill.style.color = fg;
@@ -1140,7 +1305,7 @@
 
       const sr = document.createElement("span");
       sr.className = "diff-sr";
-      sr.textContent = `${Number(d.sr || 0).toFixed(2)}★`;
+      sr.textContent = (d.sr_exact === false ? "~" : "") + `${Number(d.sr || 0).toFixed(2)}★`;
 
       const len = document.createElement("span");
       len.className = "diff-len";
@@ -1465,12 +1630,15 @@
 
     const show = Boolean(dl.running || dl.finished);
     $("#dlPanel").classList.toggle("hidden", !show);
-    if (state.lastQuery) {
-      $("#btnDownload").disabled = state.lastQuery.count === 0 || state.dlRunning;
-    }
+    updateDownloadButton();
     if (!show) {
       renderAutoCollectionMsg(null);
       return;
+    }
+    $("#dlLog").classList.toggle("hidden", state.dlLogCollapsed);
+    const toggleLogBtn = $("#btnDlToggleLog");
+    if (toggleLogBtn) {
+      toggleLogBtn.textContent = state.dlLogCollapsed ? t("dl_show_log") : t("dl_hide_log");
     }
 
     $("#dlOk").textContent = String(dl.ok || 0);
@@ -1567,6 +1735,17 @@
       if (st.version !== state.lastVersion || loadFinished || dlFinished) {
         if (loadFinished) state.expanded.clear();
         await refreshQuery(loadFinished);
+      }
+      if (st.sr_version != null && st.sr_version !== state.lastSrVersion) {
+        state.lastSrVersion = st.sr_version;
+        if (state.pendingSrBids.size > 0 && hasSrChangingMod(state.mods) && typeof api().get_mod_sr === "function") {
+          try {
+            const srMap = await api().get_mod_sr(Array.from(state.pendingSrBids), state.mods);
+            applyModSrMap(srMap);
+          } catch (e) {
+            // Ignore transient fetch errors
+          }
+        }
       }
     } catch (e) {
       // Keep polling even if a single poll throws
@@ -1746,7 +1925,16 @@
       if (state.lastStatus?.bae?.running) {
         await api().stop_bae();
       } else {
-        await api().analyze_bae(getFilters(), state.mods.length ? state.mods.join("") : "NM", 200);
+        await api().analyze_bae(getFilters(), state.mods.length ? state.mods.join("") : "NM", 0, false, true);
+      }
+      await pollStatus();
+    });
+
+    $("#btnSumAnalyzeBae").addEventListener("click", async () => {
+      if (state.lastStatus?.bae?.running) {
+        await api().stop_bae();
+      } else {
+        await api().analyze_bae(getFilters(), state.mods.length ? state.mods.join("") : "NM", 0, true, true);
       }
       await pollStatus();
     });
@@ -1759,8 +1947,16 @@
     $("#arMax").addEventListener("input", () => scheduleFilterChange(150));
     $("#search").addEventListener("input", () => scheduleFilterChange(150));
     $("#optVideo").addEventListener("change", () => scheduleFilterChange(40));
-    $("#optSkipHave").addEventListener("change", () => scheduleFilterChange(40));
     $("#optPlayedOnly").addEventListener("change", () => scheduleFilterChange(40));
+    $$("#listViewTabs button").forEach((btn) => {
+      btn.addEventListener("click", () => setListView(btn.dataset.view));
+    });
+    $("#sumHave").addEventListener("click", () => setListView("have"));
+    $("#btnDlToggleLog").addEventListener("click", () => {
+      state.dlLogCollapsed = !state.dlLogCollapsed;
+      $("#dlLog").classList.toggle("hidden", state.dlLogCollapsed);
+      $("#btnDlToggleLog").textContent = state.dlLogCollapsed ? t("dl_show_log") : t("dl_hide_log");
+    });
     $("#optAutoCollection").addEventListener("change", async () => {
       state.autoCollection = $("#optAutoCollection").checked;
       await api().set_auto_collection(state.autoCollection);
@@ -1775,9 +1971,7 @@
           entry.mods = null;
           loadSetDetails(sid);
         }
-        if (hasBaeFilter()) {
-          refreshQuery(true);
-        }
+        refreshQuery(true);
       });
     });
 
@@ -1799,6 +1993,16 @@
 
     $("#btnDownload").addEventListener("click", async () => {
       showDlNotice("");
+      if (state.dlRunning) {
+        const res = await api().enqueue_download(getFilters());
+        if (res && res.ok) {
+          showDlNotice(t("dl_enqueued", { n: res.added || 0 }), true);
+          await pollStatus();
+        } else {
+          showDlNotice(errorText(res?.error || "unknown"));
+        }
+        return;
+      }
       const res = await api().start_download(getFilters());
       if (res && res.ok) {
         state.logSig = "";

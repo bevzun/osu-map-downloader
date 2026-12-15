@@ -191,9 +191,20 @@ class TestMetaCacheAndLibrary(unittest.TestCase):
         self.assertEqual(res_skip["blocked"], 1)
         self.assertEqual(res_skip["count"], 2)  # 300 and 400 only
 
-        # When skip_have=False, have items are included in todo count, while blocked remain excluded
+        # Installed maps are always skipped from download queue even if skip_have=False is passed
         res_noskip = self.lib.query(_f(skip_have=False), have={100}, blocked={200})
-        self.assertEqual(res_noskip["count"], 3)  # 100, 300, 400
+        self.assertEqual(res_noskip["count"], 2)  # 300 and 400 only
+
+        # Separate view="todo" and view="have" tabs
+        res_todo = self.lib.query(_f(view="todo"), have={100}, blocked={200})
+        self.assertEqual(res_todo["view"], "todo")
+        self.assertEqual(res_todo["view_total"], 2)
+        self.assertEqual({i["id"] for i in res_todo["items"]}, {300, 400})
+
+        res_have = self.lib.query(_f(view="have"), have={100}, blocked={200})
+        self.assertEqual(res_have["view"], "have")
+        self.assertEqual(res_have["view_total"], 1)
+        self.assertEqual([i["id"] for i in res_have["items"]], [100])
 
         # If a set is in both have and blocked, it counts as have (not blocked)
         res_overlap = self.lib.query(_f(skip_have=True), have={100}, blocked={100, 200})
@@ -559,6 +570,49 @@ class TestDownloaderAndState(unittest.TestCase):
         self.dl.clear_finished()
         self.assertFalse(self.dl.progress()["finished"])
 
+    def test_enqueue_appends_and_deduplicates_during_active_run(self):
+        payload = b"PK\x03\x04" + b"a" * 1100
+        first_started = threading.Event()
+        allow_finish = threading.Event()
+
+        def fake_get(url, **kwargs):
+            if "/1001" in url:
+                first_started.set()
+                allow_finish.wait(timeout=3)
+            return _FakeResponse(200, headers={"Content-Length": str(len(payload))}, chunks=[payload])
+
+        fake_sess = mock.MagicMock()
+        fake_sess.get.side_effect = fake_get
+        done_ids: list[int] = []
+        done_evt = threading.Event()
+
+        with mock.patch.object(downloader, "session", return_value=fake_sess):
+            self.assertTrue(
+                self.dl.start(
+                    [{"id": 1001, "title": "First"}],
+                    str(self.songs_path),
+                    True,
+                    2000,
+                    on_done=lambda ids, c: (done_ids.extend(ids), done_evt.set()),
+                )
+            )
+            self.assertTrue(first_started.wait(timeout=2))
+            self.assertTrue(self.dl.is_running())
+            added = self.dl.enqueue(
+                [{"id": 1001, "title": "Dup"}, {"id": 1002, "title": "Second"}],
+                3000,
+            )
+            self.assertEqual(added, 1)
+            p_mid = self.dl.progress()
+            self.assertEqual(p_mid["total"], 2)
+            self.assertEqual(p_mid["bytes_total"], 5000)
+            allow_finish.set()
+            self.assertTrue(done_evt.wait(timeout=4))
+            self.dl.thread.join(timeout=2)
+
+        self.assertEqual(done_ids, [1001, 1002])
+        self.assertFalse(self.dl.is_running())
+
 
 class TestOsuApi(unittest.TestCase):
     def test_user_url_and_handle_parsing(self):
@@ -778,6 +832,23 @@ class TestMainApi(unittest.TestCase):
                 self.api._style_thread.join(timeout=5)
                 self.assertFalse(self.api._style_thread.is_alive())
             self.assertEqual(self.api.status()["styles"]["done"], n)
+
+    def test_enqueue_download_while_downloading(self):
+        # Add another downloadable set 104 alongside 103
+        self.api._lib.sets[104] = _make_set(104, artist="Delta", title="SecondAvailable", plays=40, full=True)
+        with mock.patch.object(self.api._dl, "is_running", return_value=True), \
+             mock.patch.object(self.api._dl, "queued_ids", return_value={103}), \
+             mock.patch.object(self.api._dl, "enqueue", return_value=1) as m_enq:
+            res = self.api.enqueue_download(_f())
+        self.assertEqual(res, {"ok": True, "added": 1, "queued": True})
+        queued_items = m_enq.call_args.args[0]
+        self.assertEqual([it["id"] for it in queued_items], [104])
+
+        # If all matching sets are already queued, returns already_queued
+        with mock.patch.object(self.api._dl, "is_running", return_value=True), \
+             mock.patch.object(self.api._dl, "queued_ids", return_value={103, 104}):
+            res_empty = self.api.enqueue_download(_f())
+        self.assertEqual(res_empty, {"ok": False, "error": "already_queued"})
 
 
 class TestPPCalculator(unittest.TestCase):

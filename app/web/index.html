@@ -179,7 +179,6 @@
 
       <div class="toggles">
         <label class="switch"><input type="checkbox" id="optVideo" checked><span></span><div><div data-t="video"></div><div class="small muted" data-t="video_hint"></div></div></label>
-        <label class="switch"><input type="checkbox" id="optSkipHave" checked><span></span><div data-t="skip_have"></div></label>
         <label class="switch"><input type="checkbox" id="optPlayedOnly" checked><span></span><div><div data-t="played_only"></div><div class="small muted" data-t="played_only_hint"></div></div></label>
         <label class="switch"><input type="checkbox" id="optAutoCollection"><span></span><div><div data-t="auto_collection"></div><div class="small muted" data-t="auto_collection_hint"></div></div></label>
       </div>
@@ -195,8 +194,12 @@
         <div class="sum-sub small muted">
           <span id="sumExact"></span>
           <button class="link" id="btnRefine"></button>
-          <span id="sumHave"></span>
+          <button type="button" class="link hidden" id="sumHave"></button>
           <span id="sumBlocked"></span>
+        </div>
+        <div class="sum-bae-notice hidden" id="sumBaeNotice">
+          <span id="sumBaeText"></span>
+          <button type="button" class="btn ghost small sum-bae-btn" id="btnSumAnalyzeBae"></button>
         </div>
       </div>
       <div class="sum-side">
@@ -222,6 +225,7 @@
           <span class="muted">∅ <b id="dlMiss">0</b> <span data-t="dl_missing"></span></span>
         </div>
         <div class="dl-actions">
+          <button type="button" class="btn ghost small" id="btnDlToggleLog"></button>
           <button class="btn ghost small" id="btnPause" data-t="dl_pause"></button>
           <button class="btn ghost small" id="btnCancel" data-t="dl_cancel"></button>
           <button class="btn primary small hidden" id="btnDlClose" data-t="dl_close"></button>
@@ -237,7 +241,13 @@
     </div>
 
     <div class="list-head">
-      <div class="muted small" id="listInfo"></div>
+      <div class="list-head-left">
+        <div class="seg list-view-tabs" id="listViewTabs">
+          <button type="button" data-view="todo" class="active"><span data-t="tab_to_download"></span> <span class="tab-cnt" id="tabTodoCount">0</span></button>
+          <button type="button" data-view="have"><span data-t="tab_installed"></span> <span class="tab-cnt" id="tabHaveCount">0</span></button>
+        </div>
+        <div class="muted small" id="listInfo"></div>
+      </div>
       <div class="list-controls">
         <div class="mod-bar" id="globalMods">
           <span class="mod-label" data-t="mods"></span>

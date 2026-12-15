@@ -59,6 +59,49 @@ def normalize_mods(mods) -> tuple[list[str], int]:
     return ordered, bits
 
 
+def sr_mods_key(mods) -> tuple[str, int]:
+    """Return canonical SR-affecting mod key ('NM' or e.g. 'DT', 'HRDT') and bitmask (HD stripped)."""
+    ordered, _ = normalize_mods(mods)
+    sr_mods = [m for m in ordered if m != "HD"]
+    if not sr_mods:
+        return "NM", 0
+    return "".join(sr_mods), sum(MOD_BITS[m] for m in sr_mods)
+
+
+def estimate_sr_for_mods(base_sr: float, mods) -> float:
+    """Quick pre-rosu SR estimate by mod multipliers until exact calculation finishes."""
+    sr_key, _ = sr_mods_key(mods)
+    sr = float(base_sr or 0.0)
+    if sr_key == "NM" or sr <= 0.0:
+        return round(sr, 2)
+    mult = 1.0
+    if "DT" in sr_key:
+        mult *= 1.44
+    elif "HT" in sr_key:
+        mult *= 0.74
+    if "HR" in sr_key:
+        mult *= 1.07
+    elif "EZ" in sr_key:
+        mult *= 0.85
+    if "FL" in sr_key:
+        mult *= 1.12
+    return round(sr * mult, 2)
+
+
+def calc_sr_from_bytes(raw_bytes: bytes | None, mod_bits: int) -> float | None:
+    """Compute exact rosu-pp-py star rating for raw .osu bytes and mod bitmask."""
+    if not _is_valid_osu(raw_bytes):
+        return None
+    try:
+        bm = rosu.Beatmap(bytes=raw_bytes)
+        if bm.is_suspicious():
+            return None
+        da = rosu.Difficulty(mods=mod_bits, lazer=False).calculate(bm)
+        return round(_safe_float(getattr(da, "stars", 0.0), 0.0), 2)
+    except Exception:
+        return None
+
+
 def _is_valid_osu(raw: bytes | None) -> bool:
     return bool(raw and b"osu file format" in raw[:256])
 
@@ -157,16 +200,61 @@ class PPCalculator:
             return None
         return self.find_in_set_dirs(set_dirs, beatmap_id, version)
 
-    def _fetch_public_osu(self, beatmap_id: int, stop: threading.Event | None = None) -> bytes | None:
-        urls = (
+    def _fetch_public_osu(
+        self,
+        beatmap_id: int,
+        stop: threading.Event | None = None,
+        balanced: bool = False,
+    ) -> bytes | None:
+        urls = [
             (f"https://osu.direct/api/osu/{beatmap_id}", LIMITERS.get("osu.direct")),
             (f"https://osu.ppy.sh/osu/{beatmap_id}", LIMITERS.get("osu.ppy.sh.osu")),
-        )
-        for url, limiter in urls:
+        ]
+        if not balanced:
+            for url, limiter in urls:
+                if stop is not None and stop.is_set():
+                    return None
+                if limiter is not None and not limiter.wait(stop):
+                    return None
+                try:
+                    r = session().get(url, timeout=15)
+                except requests.RequestException:
+                    continue
+                if r.status_code == 429 and limiter is not None:
+                    limiter.block_for(retry_after(r, 30))
+                    continue
+                if r.status_code == 200 and _is_valid_osu(r.content):
+                    return r.content
+            return None
+
+        import time as _time
+        remaining = list(urls)
+        while remaining:
             if stop is not None and stop.is_set():
                 return None
-            if limiter is not None and not limiter.wait(stop):
-                return None
+            chosen_idx = None
+            min_delay = 1e9
+            for idx, (_u, lim) in enumerate(remaining):
+                if lim is None:
+                    chosen_idx = idx
+                    min_delay = 0.0
+                    break
+                ok, delay = lim.try_acquire()
+                if ok:
+                    chosen_idx = idx
+                    min_delay = 0.0
+                    break
+                if delay < min_delay:
+                    min_delay = delay
+            if chosen_idx is None:
+                wait_s = min(max(0.02, min_delay), 0.5)
+                if stop is not None:
+                    if stop.wait(wait_s):
+                        return None
+                else:
+                    _time.sleep(wait_s)
+                continue
+            url, limiter = remaining.pop(chosen_idx)
             try:
                 r = session().get(url, timeout=15)
             except requests.RequestException:
@@ -188,6 +276,7 @@ class PPCalculator:
         fetch_remote: bool = True,
         save_disk: bool = True,
         stop: threading.Event | None = None,
+        balanced: bool = False,
     ) -> bytes | None:
         cached = self._cache_osu_get(beatmap_id)
         if cached is not None:
@@ -212,7 +301,7 @@ class PPCalculator:
         if not fetch_remote:
             return None
 
-        fetched = self._fetch_public_osu(beatmap_id, stop=stop)
+        fetched = self._fetch_public_osu(beatmap_id, stop=stop, balanced=balanced)
         if fetched is not None:
             self._cache_osu_put(beatmap_id, fetched)
             if save_disk:

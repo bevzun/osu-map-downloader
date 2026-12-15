@@ -387,6 +387,7 @@ def analyze_osu_style(
     bm=None,
     da=None,
     ba=None,
+    st=None,
     mod_bits: int = 0,
 ) -> list[int] | None:
     """Return [aim_pct, stream_pct, tech_pct] summing to 100 for osu!standard, or None."""
@@ -402,7 +403,8 @@ def analyze_osu_style(
             da = rosu.Difficulty(mods=mod_bits, lazer=False).calculate(bm)
         if ba is None:
             ba = rosu.BeatmapAttributesBuilder(map=bm, mods=mod_bits).build()
-        st = rosu.Difficulty(mods=mod_bits, lazer=False).strains(bm)
+        if st is None:
+            st = rosu.Difficulty(mods=mod_bits, lazer=False).strains(bm)
 
         clock = float(getattr(ba, "clock_rate", 1.0) or 1.0)
         if clock <= 0:

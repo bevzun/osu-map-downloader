@@ -6,6 +6,22 @@ All notable changes to **osu! Map Downloader** are documented in this file.
 
 ---
 
+## [v0.4.1] — 2026-12-15
+
+### Added & Improved
+- **“To download” | “Already have” tabs & live download queue:**
+  - Beatmaps already present in `Songs/` are always skipped when downloading and moved to a dedicated **“Already have”** tab.
+  - Searching, filtering, and browsing run in parallel while downloading — newly filtered maps can be queued immediately with **“+ Add to queue”**, and the download log is collapsible.
+- **Mod-recalculated star rating & length before expanding cards:**
+  - Selecting a global mod (`NM / HD / HR / DT / EZ / HT / FL`) recalculates star ratings and map lengths directly on collapsed cards (instant estimate refined live by exact `rosu-pp-py`), and star-rating filters, length filters, and sorting apply to those mod values.
+- **Single NM analysis powers all mods:**
+  - Analyzing maps once in NM automatically computes exact effective **BPM** and **AR** across `HD / HR / DT / EZ / HT / FL` and mod combinations without re-analyzing per mod.
+- **Faster pattern analysis & pre-baked starter index:**
+  - Dual-host `.osu` fetching (`osu.direct` + `osu.ppy.sh`), multi-threaded worker pool, SQLite WAL with batched writes, primary-diff-first pass, and an actionable **“Analyze new”** prompt under pattern filters.
+  - Pre-baked NM pattern index for **6,623** beatmapsets included in the built-in pack.
+
+---
+
 ## [v0.4.0] — 2026-12-15
 
 ### Added

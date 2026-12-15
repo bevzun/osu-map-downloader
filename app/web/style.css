@@ -883,6 +883,31 @@ select {
   gap: 6px 10px;
 }
 
+.sum-bae-notice {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.sum-bae-notice.warn {
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.4);
+  color: var(--warn);
+}
+
+.sum-bae-btn {
+  flex-shrink: 0;
+}
+
 .sum-side {
   display: flex;
   flex-direction: column;
@@ -973,6 +998,10 @@ select {
   color: var(--bad);
   font-size: 12px;
   font-weight: 600;
+}
+
+.sum-err.sum-notice-ok {
+  color: var(--ok);
 }
 
 /* Download panel */
@@ -1076,6 +1105,34 @@ select {
   flex-wrap: wrap;
   gap: 10px 14px;
   padding: 2px 2px;
+}
+
+.list-head-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.list-view-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.list-view-tabs .tab-cnt {
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.list-view-tabs button.active .tab-cnt {
+  background: rgba(255, 102, 170, 0.22);
+  color: #fbcfe8;
 }
 
 .list-controls {
@@ -1439,6 +1496,10 @@ select {
 .diff-pill.dim {
   opacity: 0.36;
   filter: grayscale(0.45);
+}
+
+.diff-pill.sr-pending {
+  opacity: 0.72;
 }
 
 .diff-more-tag {

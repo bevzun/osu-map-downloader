@@ -56,6 +56,8 @@ class Downloader:
         self.lock = threading.Lock()
         self.on_ok = None
         self.on_done = None
+        self._items: list[dict] = []
+        self._queued_ids: set[int] = set()
         self._reset_progress()
 
     def _reset_progress(self):
@@ -71,17 +73,46 @@ class Downloader:
 
     # ---------- public API
     def start(self, items: list[dict], folder: str, video: bool, est_bytes: int, on_ok=None, on_done=None):
-        if self.thread and self.thread.is_alive():
-            return False
-        self.on_ok = on_ok
-        self.on_done = on_done
-        self._reset_progress()
-        self.stop.clear()
-        self.unpaused.set()
-        self.p.update(running=True, total=len(items), bytes_total=est_bytes, started=time.time())
-        self.thread = threading.Thread(target=self._run, args=(items, Path(folder), video), daemon=True)
-        self.thread.start()
-        return True
+        with self.lock:
+            if self.thread and self.thread.is_alive():
+                return False
+            self.on_ok = on_ok
+            self.on_done = on_done
+            self._reset_progress()
+            self._items = [dict(it) for it in items]
+            self._queued_ids = {int(it["id"]) for it in self._items if it.get("id") is not None}
+            self.stop.clear()
+            self.unpaused.set()
+            self.p.update(running=True, total=len(self._items), bytes_total=est_bytes, started=time.time())
+            self.thread = threading.Thread(target=self._run, args=(Path(folder), video), daemon=True)
+            self.thread.start()
+            return True
+
+    def is_running(self) -> bool:
+        with self.lock:
+            return bool(self.thread and self.thread.is_alive() and self.p.get("running"))
+
+    def queued_ids(self) -> set[int]:
+        with self.lock:
+            return set(self._queued_ids)
+
+    def enqueue(self, items: list[dict], est_bytes: int = 0) -> int:
+        with self.lock:
+            if not (self.thread and self.thread.is_alive()):
+                return 0
+            new_items: list[dict] = []
+            for it in items:
+                sid = int(it["id"])
+                if sid not in self._queued_ids:
+                    self._queued_ids.add(sid)
+                    new_items.append(dict(it))
+            if not new_items:
+                return 0
+            self._items.extend(new_items)
+            self.p["total"] += len(new_items)
+            if est_bytes > 0:
+                self.p["bytes_total"] += int(est_bytes)
+            return len(new_items)
 
     def pause(self):
         self.unpaused.clear()
@@ -128,15 +159,21 @@ class Downloader:
                 return False
         return not self.stop.is_set()
 
-    def _run(self, items: list[dict], folder: Path, video: bool):
+    def _run(self, folder: Path, video: bool):
         folder.mkdir(parents=True, exist_ok=True)
         cool: dict[str, float] = {}
         ok_ids: list[int] = []
         try:
-            for i, it in enumerate(items):
+            idx = 0
+            while True:
                 if not self._pause_point():
                     break
-                self.p["index"] = i + 1
+                with self.lock:
+                    if idx >= len(self._items):
+                        break
+                    it = self._items[idx]
+                    idx += 1
+                    self.p["index"] = idx
                 sid, title = it["id"], it.get("title", "")
                 result = self._download_one(sid, title, folder, video, cool)
                 if result == "cancelled":
@@ -161,10 +198,13 @@ class Downloader:
                     self.on_done(ok_ids, self.stop.is_set())
                 except Exception:
                     pass
-            self.p["current"] = None
-            self.p["running"] = False
-            self.p["finished"] = True
-            self.p["cancelled"] = self.stop.is_set()
+            with self.lock:
+                self._items.clear()
+                self._queued_ids.clear()
+                self.p["current"] = None
+                self.p["running"] = False
+                self.p["finished"] = True
+                self.p["cancelled"] = self.stop.is_set()
 
     def _download_one(self, sid: int, title: str, folder: Path, video: bool, cool: dict) -> str:
         part = folder / f"{sid}.osz.part"

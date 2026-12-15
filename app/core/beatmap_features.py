@@ -15,6 +15,7 @@ from typing import Callable
 import rosu_pp_py as rosu
 
 from .pp_calc import normalize_mods
+from .style_calc import analyze_osu_style
 
 ANALYZER_VERSION = "bae-v2.0"
 
@@ -107,6 +108,22 @@ def canonical_mods_str(mods=None) -> tuple[str, list[str], int]:
     """Return canonical mod string ('NM' or e.g. 'HDHRDT'), acronym list, and bitmask."""
     norm_mods, mod_bits = normalize_mods(mods)
     return ("".join(norm_mods) if norm_mods else "NM"), norm_mods, mod_bits
+
+
+def adjust_bpm_ar_for_mods(bpm_nm: float, ar_nm: float, mods=None) -> tuple[float, float]:
+    """Convert NM (BPM, AR) to mod-adjusted effective (BPM, AR) using exact osu! preempt rules."""
+    _, norm_mods, _ = canonical_mods_str(mods)
+    clock = 1.5 if "DT" in norm_mods else (0.75 if "HT" in norm_mods else 1.0)
+    bpm_eff = round(float(bpm_nm or 0.0) * clock, 1)
+    ar_base = float(ar_nm or 0.0)
+    if "HR" in norm_mods:
+        ar_base = min(10.0, ar_base * 1.4)
+    elif "EZ" in norm_mods:
+        ar_base = max(0.0, ar_base * 0.5)
+    preempt = (1800.0 - 120.0 * ar_base) if ar_base < 5.0 else (1950.0 - 150.0 * ar_base)
+    preempt_eff = preempt / clock
+    ar_eff = (1800.0 - preempt_eff) / 120.0 if preempt_eff > 1200.0 else (1950.0 - preempt_eff) / 150.0
+    return bpm_eff, round(ar_eff, 2)
 
 
 def feature_vector(features: dict[str, float]) -> list[float]:
@@ -651,3 +668,74 @@ def matches_patterns(record: dict | None, wanted: set[str]) -> bool:
     if "tech" in wanted and (float(feat.get("odd_snap_ratio", 0.0) or 0.0) + float(feat.get("complex_slider_ratio", 0.0) or 0.0)) >= 0.25:
         return True
     return False
+
+
+def pack_bae_filter(record: dict | None) -> list | None:
+    """Pack a BAE record into compact [bpm, ar, pattern_bitmask] for fast NM filtering."""
+    if not isinstance(record, dict):
+        return None
+    attrs = record.get("attributes") or {}
+    mask = 0
+    for idx, key in enumerate(PATTERN_KEYS):
+        if matches_patterns(record, {key}):
+            mask |= 1 << idx
+    return [
+        round(float(attrs.get("bpm", 0.0) or 0.0), 1),
+        round(float(attrs.get("ar", 0.0) or 0.0), 2),
+        int(mask),
+    ]
+
+
+def matches_patterns_compact(bf: list | tuple | None, wanted: set[str]) -> bool:
+    """Bit-exact equivalent of matches_patterns() using a compact [bpm, ar, mask] triple."""
+    if not wanted:
+        return True
+    if not isinstance(bf, (list, tuple)) or len(bf) < 3:
+        return False
+    try:
+        mask = int(bf[2])
+    except (TypeError, ValueError):
+        return False
+    for idx, key in enumerate(PATTERN_KEYS):
+        if key in wanted and (mask & (1 << idx)):
+            return True
+    return False
+
+
+def extract_features_and_style(
+    raw_bytes: bytes | None,
+    *,
+    difficulty_id: int = 0,
+    set_id: int = 0,
+    mods="NM",
+    compute_style: bool = False,
+) -> tuple[dict | None, list[int] | None]:
+    """Parse rosu Beatmap/Difficulty/strains once and return (bae_record, style_triple)."""
+    if not raw_bytes or b"osu file format" not in raw_bytes[:256]:
+        return None, None
+    mods_str, _, mod_bits = canonical_mods_str(mods)
+    try:
+        bm = rosu.Beatmap(bytes=raw_bytes)
+        if bm.is_suspicious() or bm.mode != rosu.GameMode.Osu:
+            return None, None
+        diff_calc = rosu.Difficulty(mods=mod_bits, lazer=False)
+        da = diff_calc.calculate(bm)
+        ba = rosu.BeatmapAttributesBuilder(map=bm, mods=mod_bits).build()
+        st = diff_calc.strains(bm)
+    except Exception:
+        return None, None
+
+    rec = extract_beatmap_features(
+        raw_bytes,
+        difficulty_id=difficulty_id,
+        set_id=set_id,
+        mods=mods_str,
+        bm=bm,
+        da=da,
+        ba=ba,
+        st=st,
+    )
+    style = None
+    if compute_style and mods_str == "NM":
+        style = analyze_osu_style(raw_bytes, bm=bm, da=da, ba=ba, st=st, mod_bits=mod_bits)
+    return rec, style

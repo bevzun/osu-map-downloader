@@ -27,8 +27,9 @@ def session() -> requests.Session:
 class RateLimiter:
     """Simple sliding-window limiter: at most `per_minute` calls in any 60 s window."""
 
-    def __init__(self, per_minute: int):
+    def __init__(self, per_minute: int, min_gap: float = 0.25):
         self.per_minute = per_minute
+        self.min_gap = min_gap
         self.calls: list[float] = []
         self.lock = threading.Lock()
         self.blocked_until = 0.0
@@ -37,24 +38,26 @@ class RateLimiter:
         with self.lock:
             self.blocked_until = max(self.blocked_until, time.time() + seconds)
 
+    def try_acquire(self) -> tuple[bool, float]:
+        """Try to claim a request slot immediately; returns (acquired, suggested_wait_seconds)."""
+        with self.lock:
+            now = time.time()
+            self.calls = [t for t in self.calls if now - t < 60]
+            if now < self.blocked_until:
+                return False, self.blocked_until - now
+            if len(self.calls) >= self.per_minute:
+                return False, 60 - (now - self.calls[0]) + 0.05
+            if self.calls and now - self.calls[-1] < self.min_gap:
+                return False, self.min_gap - (now - self.calls[-1])
+            self.calls.append(now)
+            return True, 0.0
+
     def wait(self, stop: threading.Event | None = None) -> bool:
         """Block until a call is allowed. Returns False if `stop` was set while waiting."""
         while True:
-            with self.lock:
-                now = time.time()
-                self.calls = [t for t in self.calls if now - t < 60]
-                delay = 0.0
-                if now < self.blocked_until:
-                    delay = self.blocked_until - now
-                elif len(self.calls) >= self.per_minute:
-                    delay = 60 - (now - self.calls[0]) + 0.05
-                else:
-                    # keep a small gap so we never hit the mirror's 5-second burst limit
-                    if self.calls and now - self.calls[-1] < 0.25:
-                        delay = 0.25 - (now - self.calls[-1])
-                    else:
-                        self.calls.append(now)
-                        return True
+            ok, delay = self.try_acquire()
+            if ok:
+                return True
             if stop is not None:
                 if stop.wait(min(delay, 1.0)):
                     return False
@@ -64,9 +67,9 @@ class RateLimiter:
 
 # osu.direct allows 120 requests/minute per IP for everything (metadata, HEAD, downloads).
 LIMITERS: dict[str, RateLimiter] = {
-    "osu.direct": RateLimiter(100),
-    "osu.ppy.sh": RateLimiter(60),
-    "osu.ppy.sh.osu": RateLimiter(60),
+    "osu.direct": RateLimiter(112, min_gap=0.22),
+    "osu.ppy.sh": RateLimiter(60, min_gap=0.25),
+    "osu.ppy.sh.osu": RateLimiter(120, min_gap=0.22),
 }
 
 

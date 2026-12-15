@@ -56,6 +56,14 @@ CREATE TABLE IF NOT EXISTS player_profiles (
     played_diffs_json TEXT NOT NULL,
     summary_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS mod_stars (
+    difficulty_id INTEGER NOT NULL,
+    mods TEXT NOT NULL,
+    stars REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (difficulty_id, mods)
+);
 """
 
 
@@ -82,6 +90,7 @@ class AnalysisStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(_SCHEMA)
 
     @contextmanager
@@ -90,6 +99,7 @@ class AnalysisStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(self.path), timeout=30.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA synchronous=NORMAL;")
             try:
                 yield conn
                 conn.commit()
@@ -447,6 +457,52 @@ class AnalysisStore:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM player_profiles WHERE profile_id = ?", (str(profile_id),))
             return cur.rowcount > 0
+
+    def get_mod_stars(self, difficulty_ids: list[int] | set[int], mods: str) -> dict[int, float]:
+        ids = sorted({int(x) for x in difficulty_ids if x})
+        if not ids:
+            return {}
+        mods_key = str(mods or "NM")
+        out: dict[int, float] = {}
+        chunk_size = 500
+        with self._connect() as conn:
+            for idx in range(0, len(ids), chunk_size):
+                chunk = ids[idx:idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"SELECT difficulty_id, stars FROM mod_stars WHERE mods = ? AND difficulty_id IN ({placeholders})",
+                    (mods_key, *chunk),
+                )
+                for row in cur.fetchall():
+                    out[int(row["difficulty_id"])] = round(float(row["stars"]), 2)
+        return out
+
+    def get_all_mod_stars(self, mods: str) -> dict[int, float]:
+        mods_key = str(mods or "NM")
+        if mods_key == "NM":
+            return {}
+        with self._connect() as conn:
+            cur = conn.execute(
+                "SELECT difficulty_id, stars FROM mod_stars WHERE mods = ?",
+                (mods_key,),
+            )
+            return {int(row[0]): round(float(row[1]), 2) for row in cur.fetchall()}
+
+    def put_mod_stars(self, entries: list[tuple[int, str, float]]) -> None:
+        if not entries:
+            return
+        now = time.time()
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO mod_stars (difficulty_id, mods, stars, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(difficulty_id, mods) DO UPDATE SET
+                    stars = excluded.stars,
+                    updated_at = excluded.updated_at
+                """,
+                [(int(bid), str(m), round(float(sr), 2), now) for bid, m, sr in entries if bid],
+            )
 
 
 def get_or_extract(

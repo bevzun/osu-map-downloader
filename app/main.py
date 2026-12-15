@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import os
+import queue
+import re
 import sys
 import threading
 import time
 import traceback
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -15,7 +18,12 @@ if __package__ in (None, ""):
 import webview  # noqa: E402
 
 from core.analysis_store import AnalysisStore, get_or_extract  # noqa: E402
-from core.beatmap_features import ANALYZER_VERSION, canonical_mods_str  # noqa: E402
+from core.beatmap_features import (  # noqa: E402
+    ANALYZER_VERSION,
+    canonical_mods_str,
+    extract_beatmap_features,
+    extract_features_and_style,
+)
 from core.collections import collection_db_path, is_osu_running, read_collection_db, update_osu_collection  # noqa: E402
 from core.downloader import Downloader, DownloadState  # noqa: E402
 from core.library import Library, MetaCache, read_json_gz, write_json_gz  # noqa: E402
@@ -33,10 +41,32 @@ from core.paths import (  # noqa: E402
     is_compiled,
     resource_dir,
 )
-from core.pp_calc import PPCalculator  # noqa: E402
+from core.pp_calc import PPCalculator, calc_sr_from_bytes, sr_mods_key  # noqa: E402
 from core.settings import Settings  # noqa: E402
 from core.songs import scan_have  # noqa: E402
 from core.updater import Updater  # noqa: E402
+
+_SET_ID_DIR_RE = re.compile(r"^(\d+)(?:\s|$)")
+
+
+def _index_songs_dirs(songs_dir: str | None) -> dict[int, list[Path]]:
+    """Map beatmapset IDs to directories inside osu!/Songs in a single os.scandir pass."""
+    out: dict[int, list[Path]] = {}
+    if not songs_dir:
+        return out
+    root = Path(songs_dir)
+    if not root.is_dir():
+        return out
+    try:
+        with os.scandir(root) as it:
+            for e in it:
+                if e.is_dir():
+                    m = _SET_ID_DIR_RE.match(e.name)
+                    if m:
+                        out.setdefault(int(m.group(1)), []).append(Path(e.path))
+    except OSError:
+        pass
+    return out
 
 PLAYER_CACHE_HOURS = 24
 
@@ -78,6 +108,11 @@ class Api:
         self._bae_total = 0
         self._local_bae_stop = threading.Event()
         self._local_bae_thread: threading.Thread | None = None
+        self._sr_lock = threading.Lock()
+        self._sr_stop = threading.Event()
+        self._sr_thread: threading.Thread | None = None
+        self._sr_run_id = 0
+        self._sr_version = 0
         self._last_dl_ids: set[int] = set()
         self._auto_col_result: dict | None = None
         self._updater = Updater()
@@ -130,50 +165,85 @@ class Api:
             return
         stop = self._local_bae_stop = threading.Event()
 
-        def worker():
-            set_dirs_by_id: dict[int, list[Path]] = {}
-            if songs_dir:
-                root = Path(songs_dir)
-                if root.is_dir():
-                    import re
-                    rx = re.compile(r"^(\d+)(?:\s|$)")
-                    try:
-                        with os.scandir(root) as it:
-                            for e in it:
-                                if e.is_dir():
-                                    m = rx.match(e.name)
-                                    if m:
-                                        set_dirs_by_id.setdefault(int(m.group(1)), []).append(Path(e.path))
-                    except OSError:
-                        pass
-            updated = 0
-            for sid, bid, ver in todo:
-                if stop.is_set():
-                    break
+        def coordinator():
+            set_dirs_by_id = _index_songs_dirs(songs_dir)
+            cached_bids: set[int] = set()
+            cache_dir = data_dir() / "osu_cache"
+            if cache_dir.is_dir():
                 try:
-                    raw = self._pp.get_osu_bytes(sid, bid, ver, None, fetch_remote=False)
+                    with os.scandir(cache_dir) as it:
+                        for e in it:
+                            if e.is_file() and e.name.endswith(".osu"):
+                                stem = e.name[:-4]
+                                if stem.isdigit():
+                                    cached_bids.add(int(stem))
                 except OSError:
-                    break
-                if raw is None and sid in set_dirs_by_id:
-                    raw = self._pp.find_in_set_dirs(set_dirs_by_id[sid], bid, ver)
-                    if raw is not None:
-                        self._pp._cache_osu_put(bid, raw)
-                if raw is None:
-                    continue
+                    pass
+            local_todo = [item for item in todo if item[0] in set_dirs_by_id or item[1] in cached_bids]
+            if not local_todo:
+                return
+
+            work_q: queue.Queue[tuple[int, int, str]] = queue.Queue()
+            for item in local_todo:
+                work_q.put(item)
+            batch_lock = threading.Lock()
+            pending: list[dict] = []
+            updated = 0
+
+            def worker():
+                nonlocal updated
+                while not stop.is_set():
+                    try:
+                        sid, bid, ver = work_q.get_nowait()
+                    except queue.Empty:
+                        return
+                    try:
+                        raw = self._pp.get_osu_bytes(sid, bid, ver, None, fetch_remote=False)
+                    except OSError:
+                        return
+                    if raw is None and sid in set_dirs_by_id:
+                        raw = self._pp.find_in_set_dirs(set_dirs_by_id[sid], bid, ver)
+                        if raw is not None:
+                            self._pp._cache_osu_put(bid, raw)
+                    if raw is None:
+                        continue
+                    try:
+                        rec = extract_beatmap_features(raw, difficulty_id=bid, set_id=sid, mods="NM")
+                    except Exception:
+                        continue
+                    if rec is None:
+                        continue
+                    flush_batch: list[dict] | None = None
+                    with batch_lock:
+                        pending.append(rec)
+                        updated += 1
+                        if len(pending) >= 40:
+                            flush_batch = list(pending)
+                            pending.clear()
+                    if flush_batch:
+                        try:
+                            self._analysis_store.put_many(flush_batch)
+                            with self._lib.lock:
+                                self._lib.version += 1
+                        except OSError:
+                            return
+
+            n_workers = min(4, os.cpu_count() or 2, len(local_todo))
+            workers = [threading.Thread(target=worker, daemon=True) for _ in range(n_workers)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+            if pending:
                 try:
-                    rec, hit = get_or_extract(self._analysis_store, raw, difficulty_id=bid, set_id=sid, mods="NM")
-                except Exception:
-                    continue
-                if rec is not None and not hit:
-                    updated += 1
-                    if updated % 30 == 0:
-                        with self._lib.lock:
-                            self._lib.version += 1
+                    self._analysis_store.put_many(pending)
+                except OSError:
+                    pass
             if updated:
                 with self._lib.lock:
                     self._lib.version += 1
 
-        self._local_bae_thread = threading.Thread(target=worker, daemon=True)
+        self._local_bae_thread = threading.Thread(target=coordinator, daemon=True)
         self._local_bae_thread.start()
 
     # ---------------------------------------------------------- init / settings
@@ -306,6 +376,7 @@ class Api:
         self.stop_sizes()
         self.stop_styles()
         self.stop_bae()
+        self.stop_sr()
         self._lib.load_default()
         self._start_local_style_scan()
         self._start_local_bae_scan()
@@ -322,6 +393,7 @@ class Api:
         self.stop_sizes()
         self.stop_styles()
         self.stop_bae()
+        self.stop_sr()
         self._load_stop = threading.Event()
         self._load = {"busy": True, "stage": "user", "n": 0, "error": "", "detail": ""}
         threading.Thread(target=self._load_player, args=(name, force, self._load_stop), daemon=True).start()
@@ -364,7 +436,13 @@ class Api:
     def _bae_lookup_for_filters(self, filters) -> tuple[dict[int, dict] | None, set[int]]:
         f = self._lib.parse_filters(filters)
         mods_str = f["mods"]
-        analyzed_ids = self._analysis_store.analyzed_diff_ids(mods=mods_str, analyzer_version=ANALYZER_VERSION)
+        nm_ids = self._analysis_store.analyzed_diff_ids(mods="NM", analyzer_version=ANALYZER_VERSION)
+        if mods_str == "NM":
+            mod_ids: set[int] = set()
+            analyzed_ids = nm_ids
+        else:
+            mod_ids = self._analysis_store.analyzed_diff_ids(mods=mods_str, analyzer_version=ANALYZER_VERSION)
+            analyzed_ids = nm_ids | mod_ids
         need_lookup = bool(
             f["patterns"]
             or f["bpm"][0] is not None or f["bpm"][1] is not None
@@ -373,17 +451,30 @@ class Api:
         if not need_lookup:
             return None, analyzed_ids
         with self._lib.lock:
-            bids = [
+            all_osu_bids = [
                 int(d["id"])
                 for s in self._lib.sets.values()
                 for d in s.get("diffs") or []
-                if d.get("id") and d.get("m") == 0 and int(d["id"]) in analyzed_ids
+                if d.get("id") and d.get("m") == 0
             ]
-        return self._analysis_store.get_many_latest(bids, mods=mods_str, analyzer_version=ANALYZER_VERSION), analyzed_ids
+        nm_bids = [bid for bid in all_osu_bids if bid in nm_ids]
+        lookup = self._analysis_store.get_many_latest(nm_bids, mods="NM", analyzer_version=ANALYZER_VERSION)
+        if mods_str != "NM" and mod_ids:
+            mod_bids = [bid for bid in all_osu_bids if bid in mod_ids]
+            if mod_bids:
+                lookup.update(self._analysis_store.get_many_latest(mod_bids, mods=mods_str, analyzer_version=ANALYZER_VERSION))
+        return lookup, analyzed_ids
+
+    def _mod_sr_map_for_filters(self, filters) -> dict[int, float] | None:
+        sr_key, _ = sr_mods_key((filters or {}).get("mods"))
+        if sr_key == "NM":
+            return None
+        return self._analysis_store.get_all_mod_stars(sr_key)
 
     # ---------------------------------------------------------- data
     def query(self, filters, sort="plays", offset=0, limit=60):
         bae_lookup, bae_analyzed_ids = self._bae_lookup_for_filters(filters)
+        mod_sr_map = self._mod_sr_map_for_filters(filters)
         return self._lib.query(
             filters,
             self._have,
@@ -393,6 +484,7 @@ class Api:
             int(limit),
             bae_lookup=bae_lookup,
             bae_analyzed_ids=bae_analyzed_ids,
+            mod_sr_map=mod_sr_map,
         )
 
     def set_details(self, set_id, mods=None, filters=None, show_all=False):
@@ -413,16 +505,28 @@ class Api:
         diff_ok_fn = None
         if filters is not None:
             bae_lookup, _ = self._bae_lookup_for_filters(filters)
+            mod_sr_map = self._mod_sr_map_for_filters(filters)
             parsed = self._lib.parse_filters(filters)
             cand = self._lib._candidate_diffs(snap, parsed)
             cand_ids = {d.get("id") for d in cand}
-            diff_ok_fn = lambda d: (d.get("id") in cand_ids) and self._lib._diff_ok(d, parsed, bae_lookup=bae_lookup)
+            diff_ok_fn = lambda d: (d.get("id") in cand_ids) and self._lib._diff_ok(
+                d, parsed, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map
+            )
             if not show_all:
-                filtered = self._lib.matching_diffs(snap, parsed, bae_lookup=bae_lookup)
+                filtered = self._lib.matching_diffs(snap, parsed, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map)
                 if filtered:
                     snap["diffs"] = filtered
         norm_mods, diffs = self._pp.calculate_set(snap, mods or [], songs_dir=self._songs_dir(), diff_ok_fn=diff_ok_fn)
         mods_str = canonical_mods_str(norm_mods)[0]
+        sr_key, _ = sr_mods_key(norm_mods)
+        if sr_key != "NM":
+            sr_entries = [
+                (int(d["id"]), sr_key, float(d["sr"]))
+                for d in diffs
+                if d.get("id") and not d.get("error") and d.get("sr") is not None
+            ]
+            if sr_entries:
+                self._analysis_store.put_mod_stars(sr_entries)
         if not norm_mods:
             saved_any = False
             for d in diffs:
@@ -462,8 +566,11 @@ class Api:
             bae_done = self._bae_done
             bae_total = self._bae_total
             bae_running = bool(self._bae_thread and self._bae_thread.is_alive())
+        with self._sr_lock:
+            sr_version = self._sr_version
         return {
             "version": self._lib.version,
+            "sr_version": sr_version,
             "source": self._lib.source,
             "load": self._load,
             "enrich": {"done": self._lib.enrich_done, "total": self._lib.enrich_total},
@@ -479,27 +586,104 @@ class Api:
             "update": self._updater.status(self._settings.get("skipped_version", "")),
         }
 
-    def analyze_bae(self, filters=None, mods=None, limit=200):
+    def analyze_bae(self, filters=None, mods=None, limit=0, only_missing=False, primary_only=False):
         raw_f = dict(filters or {})
         f = self._lib.parse_filters(raw_f)
-        mods_str = canonical_mods_str(mods if mods is not None else raw_f.get("mods"))[0]
+        # Analyze and store under NM once; all mod filters derive BPM/AR from NM automatically.
+        target_mods = "NM"
         # Scan base-matching sets (without active BPM/AR/pattern constraints) so users can populate unanalyzed maps
         cov_f = dict(f, bpm=[None, None], ar=[None, None], patterns=set())
-        with self._lib.lock:
-            base_matched = [s for s in self._lib.sets.values() if self._lib.matches_base(s, cov_f)]
-            ordered = sorted(base_matched, key=self._lib._sort_key_fn("plays", lambda s: self._lib._candidate_diffs(s, cov_f)))
-            candidate_bids: list[tuple[int, int, str]] = []
-            seen: set[int] = set()
-            for s in ordered:
-                sid = int(s["id"])
-                for d in self._lib.base_matching_diffs(s, cov_f):
-                    bid = d.get("id")
-                    if d.get("m") == 0 and bid and int(bid) not in seen:
-                        seen.add(int(bid))
-                        candidate_bids.append((sid, int(bid), d.get("v", "")))
+        mod_sr_map = self._mod_sr_map_for_filters(raw_f)
+        existing = self._analysis_store.analyzed_diff_ids(mods=target_mods, analyzer_version=ANALYZER_VERSION)
+        have = set(self._have)
+        blocked = self._blocked() - have
 
-        existing = self._analysis_store.analyzed_diff_ids(mods=mods_str, analyzer_version=ANALYZER_VERSION)
-        todo = [item for item in candidate_bids if item[1] not in existing][: max(1, int(limit or 200))]
+        def _is_analyzed(d: dict) -> bool:
+            bid = d.get("id")
+            if not bid:
+                return True
+            if int(bid) in existing:
+                return True
+            return isinstance(d.get("bf"), (list, tuple)) and len(d["bf"]) >= 3
+
+        def _primary_diffs(sets_seq: list[dict], seen_bids: set[int]) -> list[tuple[int, int, str]]:
+            out: list[tuple[int, int, str]] = []
+            for s in sets_seq:
+                sid = int(s["id"])
+                osu_cand = [
+                    d for d in self._lib.base_matching_diffs(s, cov_f, mod_sr_map=mod_sr_map)
+                    if d.get("m") == 0 and d.get("id")
+                ]
+                if not osu_cand or any(_is_analyzed(d) for d in osu_cand):
+                    continue
+                osu_cand.sort(key=lambda d: (-int(d.get("p", 0) or 0), -float(d.get("sr", 0) or 0), int(d["id"])))
+                top = osu_cand[0]
+                bid = int(top["id"])
+                if bid not in seen_bids:
+                    seen_bids.add(bid)
+                    out.append((sid, bid, top.get("v", "")))
+            return out
+
+        def _round_robin_diffs(sets_seq: list[dict], seen_bids: set[int]) -> list[tuple[int, int, str]]:
+            buckets: list[list[tuple[int, int, str]]] = []
+            for s in sets_seq:
+                sid = int(s["id"])
+                cand = [
+                    d for d in self._lib.base_matching_diffs(s, cov_f, mod_sr_map=mod_sr_map)
+                    if d.get("m") == 0 and d.get("id") and not _is_analyzed(d)
+                ]
+                if not cand:
+                    continue
+                cand.sort(key=lambda d: (-int(d.get("p", 0) or 0), -float(d.get("sr", 0) or 0), int(d["id"])))
+                buckets.append([(sid, int(d["id"]), d.get("v", "")) for d in cand])
+            out: list[tuple[int, int, str]] = []
+            idx = 0
+            while True:
+                added = False
+                for bucket in buckets:
+                    if idx < len(bucket):
+                        sid, bid, ver = bucket[idx]
+                        if bid not in seen_bids:
+                            seen_bids.add(bid)
+                            out.append((sid, bid, ver))
+                        added = True
+                if not added:
+                    break
+                idx += 1
+            return out
+
+        with self._lib.lock:
+            base_matched = [
+                s for s in self._lib.sets.values()
+                if self._lib.matches_base(s, cov_f, mod_sr_map=mod_sr_map) and int(s["id"]) not in blocked
+            ]
+            ordered = sorted(base_matched, key=self._lib._sort_key_fn("plays", lambda s: self._lib._candidate_diffs(s, cov_f)))
+            missing_sets = [s for s in ordered if int(s["id"]) not in have]
+            have_sets = [s for s in ordered if int(s["id"]) in have]
+            seen: set[int] = set()
+            if primary_only:
+                primary_target = (
+                    missing_sets if (only_missing and f["skip_have"])
+                    else (missing_sets + have_sets if f["skip_have"] else ordered)
+                )
+                todo = _primary_diffs(primary_target, seen)
+                if not todo:
+                    if only_missing and f["skip_have"]:
+                        todo = _round_robin_diffs(missing_sets, seen)
+                    elif f["skip_have"]:
+                        todo = _round_robin_diffs(missing_sets, seen) + _round_robin_diffs(have_sets, seen)
+                    else:
+                        todo = _round_robin_diffs(ordered, seen)
+            else:
+                if only_missing and f["skip_have"]:
+                    todo = _round_robin_diffs(missing_sets, seen)
+                elif f["skip_have"]:
+                    todo = _round_robin_diffs(missing_sets, seen) + _round_robin_diffs(have_sets, seen)
+                else:
+                    todo = _round_robin_diffs(ordered, seen)
+
+        if limit is not None and int(limit) > 0:
+            todo = todo[: int(limit)]
 
         with self._bae_lock:
             prev_thread = self._bae_thread
@@ -518,26 +702,105 @@ class Api:
             prev_thread.join(timeout=2)
 
         songs = self._songs_dir()
+        need_songs_index = any(sid in have for sid, _, _ in todo)
 
-        def worker():
-            for sid, bid, ver in todo:
-                if stop.is_set():
-                    break
-                raw = self._pp.get_osu_bytes(sid, bid, ver, songs, fetch_remote=True, save_disk=False, stop=stop)
-                if raw is not None and not stop.is_set():
-                    get_or_extract(self._analysis_store, raw, difficulty_id=bid, set_id=sid, mods=mods_str)
+        def coordinator():
+            set_dirs_by_id = _index_songs_dirs(songs) if need_songs_index else {}
+            work_q: queue.Queue[tuple[int, int, str]] = queue.Queue()
+            for item in todo:
+                work_q.put(item)
+            rec_lock = threading.Lock()
+            pending_records: list[dict] = []
+            styles_added = 0
+
+            def _flush_records(records: list[dict]):
+                if not records:
+                    return
+                try:
+                    self._analysis_store.put_many(records)
+                except OSError:
+                    return
                 with self._bae_lock:
                     if run_id == self._bae_run_id:
-                        self._bae_done += 1
-                        if self._bae_done % 25 == 0:
-                            with self._lib.lock:
-                                self._lib.version += 1
+                        with self._lib.lock:
+                            self._lib.version += 1
+
+            def worker():
+                nonlocal styles_added
+                while not stop.is_set():
+                    try:
+                        sid, bid, ver = work_q.get_nowait()
+                    except queue.Empty:
+                        return
+                    if sid in have:
+                        raw = self._pp.get_osu_bytes(sid, bid, ver, None, fetch_remote=False)
+                        if raw is None and sid in set_dirs_by_id:
+                            raw = self._pp.find_in_set_dirs(set_dirs_by_id[sid], bid, ver)
+                            if raw is not None:
+                                self._pp._cache_osu_put(bid, raw)
+                        if raw is None:
+                            raw = self._pp.get_osu_bytes(
+                                sid, bid, ver, None, fetch_remote=True, save_disk=False, stop=stop, balanced=True
+                            )
+                    else:
+                        raw = self._pp.get_osu_bytes(
+                            sid, bid, ver, None, fetch_remote=True, save_disk=False, stop=stop, balanced=True
+                        )
+
+                    rec = None
+                    style = None
+                    if raw is not None and not stop.is_set():
+                        want_style = self._lib.style_cache.get(bid) is None
+                        rec, style = extract_features_and_style(
+                            raw, difficulty_id=bid, set_id=sid, mods=target_mods, compute_style=want_style
+                        )
+                        if style is not None:
+                            self._lib.put_style(bid, style, save=False, bump_version=False)
+
+                    flush_batch: list[dict] | None = None
+                    save_styles_now = False
+                    with self._bae_lock:
+                        if run_id == self._bae_run_id:
+                            self._bae_done += 1
+                            done_n = self._bae_done
+                        else:
+                            done_n = 0
+                    with rec_lock:
+                        if rec is not None:
+                            pending_records.append(rec)
+                        if style is not None:
+                            styles_added += 1
+                            if styles_added % 40 == 0:
+                                save_styles_now = True
+                        thresh = 10 if done_n <= 30 else 20
+                        if len(pending_records) >= thresh:
+                            flush_batch = list(pending_records)
+                            pending_records.clear()
+
+                    if save_styles_now:
+                        self._lib.style_cache.save()
+                    if flush_batch:
+                        _flush_records(flush_batch)
+
+            n_workers = min(6, len(todo))
+            workers = [threading.Thread(target=worker, daemon=True) for _ in range(n_workers)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+            with rec_lock:
+                rem = list(pending_records)
+                pending_records.clear()
+            if rem:
+                _flush_records(rem)
+            if styles_added:
+                self._lib.style_cache.save()
             with self._bae_lock:
                 if run_id == self._bae_run_id:
                     with self._lib.lock:
                         self._lib.version += 1
 
-        t = threading.Thread(target=worker, daemon=True)
+        t = threading.Thread(target=coordinator, daemon=True)
         with self._bae_lock:
             if run_id == self._bae_run_id:
                 self._bae_thread = t
@@ -547,6 +810,166 @@ class Api:
     def stop_bae(self):
         with self._bae_lock:
             self._bae_stop.set()
+
+    def stop_sr(self):
+        with self._sr_lock:
+            self._sr_stop.set()
+            self._sr_run_id += 1
+
+    def get_mod_sr(self, diff_ids, mods=None):
+        sr_key, _ = sr_mods_key(mods)
+        if sr_key == "NM" or not diff_ids:
+            return {}
+        bids = [int(x) for x in diff_ids if x]
+        found = self._analysis_store.get_mod_stars(bids, sr_key)
+        return {str(k): v for k, v in found.items()}
+
+    def calc_visible_sr(self, items, mods=None):
+        sr_key, mod_bits = sr_mods_key(mods)
+        if sr_key == "NM" or not items:
+            self.stop_sr()
+            return {"sr_key": sr_key, "values": {}, "pending": 0}
+
+        ordered_items: list[tuple[int, int, str]] = []
+        seen_bids: set[int] = set()
+        for it in items:
+            try:
+                sid = int(it.get("sid") or it.get("id") or 0)
+            except (TypeError, ValueError):
+                sid = 0
+            for d in it.get("diffs") or []:
+                bid_raw = d.get("id")
+                if not bid_raw:
+                    continue
+                bid = int(bid_raw)
+                if bid in seen_bids:
+                    continue
+                seen_bids.add(bid)
+                ordered_items.append((sid, bid, str(d.get("v") or "")))
+
+        if not ordered_items:
+            return {"sr_key": sr_key, "values": {}, "pending": 0}
+
+        all_bids = [bid for _, bid, _ in ordered_items]
+        values: dict[int, float] = self._analysis_store.get_mod_stars(all_bids, sr_key)
+
+        have = set(self._have)
+        cache_dir = data_dir() / "osu_cache"
+        local_todo: list[tuple[int, int, str]] = []
+        remote_todo: list[tuple[int, int, str]] = []
+        for sid, bid, ver in ordered_items:
+            if bid in values:
+                continue
+            has_local = (
+                (sid in have)
+                or (self._pp._cache_osu_get(bid) is not None)
+                or (cache_dir / f"{bid}.osu").is_file()
+            )
+            if has_local:
+                local_todo.append((sid, bid, ver))
+            else:
+                remote_todo.append((sid, bid, ver))
+
+        if local_todo:
+            need_songs = any(sid in have for sid, _, _ in local_todo)
+            set_dirs_by_id = _index_songs_dirs(self._songs_dir()) if need_songs else {}
+
+            def _calc_local(entry: tuple[int, int, str]) -> tuple[int, int, str, float | None]:
+                sid, bid, ver = entry
+                raw = self._pp.get_osu_bytes(sid, bid, ver, None, fetch_remote=False)
+                if raw is None and sid in set_dirs_by_id:
+                    raw = self._pp.find_in_set_dirs(set_dirs_by_id[sid], bid, ver)
+                    if raw is not None:
+                        self._pp._cache_osu_put(bid, raw)
+                if raw is None:
+                    return sid, bid, ver, None
+                sr_val = calc_sr_from_bytes(raw, mod_bits)
+                return sid, bid, ver, sr_val
+
+            new_entries: list[tuple[int, str, float]] = []
+            with ThreadPoolExecutor(max_workers=min(4, len(local_todo))) as pool:
+                for sid, bid, ver, sr_val in pool.map(_calc_local, local_todo):
+                    if sr_val is not None:
+                        values[bid] = sr_val
+                        new_entries.append((bid, sr_key, sr_val))
+                    else:
+                        remote_todo.append((sid, bid, ver))
+            if new_entries:
+                self._analysis_store.put_mod_stars(new_entries)
+
+        with self._sr_lock:
+            prev_thread = self._sr_thread
+            self._sr_stop.set()
+            self._sr_run_id += 1
+            run_id = self._sr_run_id
+            if not remote_todo:
+                self._sr_thread = None
+                return {"sr_key": sr_key, "values": {str(k): v for k, v in values.items()}, "pending": 0}
+            self._sr_stop = threading.Event()
+            stop = self._sr_stop
+
+        if prev_thread and prev_thread.is_alive():
+            prev_thread.join(timeout=1.5)
+
+        def sr_coordinator():
+            work_q: queue.Queue[tuple[int, int, str]] = queue.Queue()
+            for item in remote_todo:
+                work_q.put(item)
+            batch_lock = threading.Lock()
+            pending_sr: list[tuple[int, str, float]] = []
+
+            def _flush(entries: list[tuple[int, str, float]]):
+                if not entries:
+                    return
+                try:
+                    self._analysis_store.put_mod_stars(entries)
+                except OSError:
+                    return
+                with self._sr_lock:
+                    if run_id == self._sr_run_id:
+                        self._sr_version += 1
+
+            def worker():
+                while not stop.is_set():
+                    try:
+                        sid, bid, ver = work_q.get_nowait()
+                    except queue.Empty:
+                        return
+                    raw = self._pp.get_osu_bytes(
+                        sid, bid, ver, None, fetch_remote=True, save_disk=False, stop=stop, balanced=True
+                    )
+                    if raw is None or stop.is_set():
+                        continue
+                    sr_val = calc_sr_from_bytes(raw, mod_bits)
+                    if sr_val is None:
+                        continue
+                    flush_batch: list[tuple[int, str, float]] | None = None
+                    with batch_lock:
+                        pending_sr.append((bid, sr_key, sr_val))
+                        if len(pending_sr) >= 4:
+                            flush_batch = list(pending_sr)
+                            pending_sr.clear()
+                    if flush_batch:
+                        _flush(flush_batch)
+
+            n_workers = min(6, len(remote_todo))
+            workers = [threading.Thread(target=worker, daemon=True) for _ in range(n_workers)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+            with batch_lock:
+                rem = list(pending_sr)
+                pending_sr.clear()
+            if rem:
+                _flush(rem)
+
+        t = threading.Thread(target=sr_coordinator, daemon=True)
+        with self._sr_lock:
+            if run_id == self._sr_run_id:
+                self._sr_thread = t
+                t.start()
+        return {"sr_key": sr_key, "values": {str(k): v for k, v in values.items()}, "pending": len(remote_todo)}
 
     def analyze_styles(self, filters, sort="plays"):
         self.stop_styles()
@@ -558,7 +981,13 @@ class Api:
         self._style_stop = threading.Event()
         self._style_thread = threading.Thread(
             target=self._lib.analyze_styles_items,
-            args=(todo, self._pp, self._songs_dir(), self._style_stop),
+            args=(
+                todo,
+                self._pp,
+                self._songs_dir(),
+                self._style_stop,
+                lambda sid, bid, raw: get_or_extract(self._analysis_store, raw, difficulty_id=bid, set_id=sid, mods="NM"),
+            ),
             daemon=True,
         )
         self._style_thread.start()
@@ -570,7 +999,10 @@ class Api:
     def refine_sizes(self, filters):
         self.stop_sizes()
         bae_lookup, _ = self._bae_lookup_for_filters(filters)
-        items, _, f = self._lib.select(filters, self._have, self._blocked() - self._have, bae_lookup=bae_lookup)
+        mod_sr_map = self._mod_sr_map_for_filters(filters)
+        items, _, f = self._lib.select(
+            filters, self._have, self._blocked() - self._have, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map
+        )
         ids = [i["id"] for i in items]
         self._size_stop = threading.Event()
         self._size_thread = threading.Thread(target=self._lib.refine_sizes, args=(ids, f["video"], self._size_stop), daemon=True)
@@ -595,7 +1027,8 @@ class Api:
             except Exception:
                 existing_names = []
         bae_lookup, _ = self._bae_lookup_for_filters(filters or {})
-        specs_all = self._lib.collection_specs(filters or {}, bae_lookup=bae_lookup)
+        mod_sr_map = self._mod_sr_map_for_filters(filters or {})
+        specs_all = self._lib.collection_specs(filters or {}, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map)
         have_matched = sum(1 for sid in specs_all if sid in self._have)
         last_dl = len(self._last_dl_ids & self._have)
         default_name = (self._lib.source.get("name") or APP_AUTHOR).strip() or APP_AUTHOR
@@ -618,20 +1051,28 @@ class Api:
             specs = self._lib.collection_specs(f, set_ids=target_ids)
         else:
             bae_lookup, _ = self._bae_lookup_for_filters(f)
-            all_specs = self._lib.collection_specs(f, bae_lookup=bae_lookup)
+            mod_sr_map = self._mod_sr_map_for_filters(f)
+            all_specs = self._lib.collection_specs(f, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map)
             specs = {sid: sp for sid, sp in all_specs.items() if sid in self._have}
         return update_osu_collection(d, name, specs, only_matching=bool(only_matching), replace=bool(replace))
 
     def start_download(self, filters):
+        if self._dl.is_running():
+            return self.enqueue_download(filters)
         d = self._songs_dir()
         if not d:
             return {"ok": False, "error": "no_folder"}
         self.stop_sizes()
         self.stop_styles()
+        self.stop_bae()
+        self.stop_sr()
         self.rescan_songs()
         filters_copy = dict(filters or {})
         bae_lookup, _ = self._bae_lookup_for_filters(filters_copy)
-        items, total, f = self._lib.select(filters_copy, self._have, self._blocked() - self._have, bae_lookup=bae_lookup)
+        mod_sr_map = self._mod_sr_map_for_filters(filters_copy)
+        items, total, f = self._lib.select(
+            filters_copy, self._have, self._blocked() - self._have, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map
+        )
         if not items:
             return {"ok": False, "error": "nothing"}
 
@@ -648,10 +1089,14 @@ class Api:
             if not (self._settings.get("auto_collection") and dl_ids):
                 return
             self.rescan_songs()
-            specs = self._lib.collection_specs(filters_copy)
+            col_bae_lookup, _ = self._bae_lookup_for_filters(filters_copy)
+            col_mod_sr_map = self._mod_sr_map_for_filters(filters_copy)
+            specs = self._lib.collection_specs(filters_copy, bae_lookup=col_bae_lookup, mod_sr_map=col_mod_sr_map)
             target_specs = {sid: sp for sid, sp in specs.items() if sid in self._have}
             if not target_specs:
-                target_specs = self._lib.collection_specs(filters_copy, set_ids=set(dl_ids) & self._have)
+                target_specs = self._lib.collection_specs(
+                    filters_copy, set_ids=set(dl_ids) & self._have, bae_lookup=col_bae_lookup, mod_sr_map=col_mod_sr_map
+                )
             col_name = (self._lib.source.get("name") or APP_AUTHOR).strip() or APP_AUTHOR
             self._auto_col_result = update_osu_collection(
                 d, col_name, target_specs, only_matching=True, replace=False
@@ -659,6 +1104,27 @@ class Api:
 
         ok = self._dl.start(items, d, f["video"], total, on_ok=on_ok, on_done=on_done)
         return {"ok": ok, "count": len(items)}
+
+    def enqueue_download(self, filters):
+        if not self._dl.is_running():
+            return self.start_download(filters)
+        self.rescan_songs()
+        filters_copy = dict(filters or {})
+        bae_lookup, _ = self._bae_lookup_for_filters(filters_copy)
+        mod_sr_map = self._mod_sr_map_for_filters(filters_copy)
+        items, total, _ = self._lib.select(
+            filters_copy,
+            self._have | self._dl.queued_ids(),
+            self._blocked() - self._have,
+            bae_lookup=bae_lookup,
+            mod_sr_map=mod_sr_map,
+        )
+        if not items:
+            return {"ok": False, "error": "already_queued"}
+        added = self._dl.enqueue(items, total)
+        if added <= 0:
+            return {"ok": False, "error": "already_queued"}
+        return {"ok": True, "added": added, "queued": True}
 
     def pause(self):
         self._dl.pause()
@@ -699,6 +1165,7 @@ def main():
         api.stop_sizes()
         api.stop_styles()
         api.stop_bae()
+        api.stop_sr()
         api._dl.cancel()
         api._updater.cancel()
         api._lib.stop_background()
@@ -706,6 +1173,8 @@ def main():
             api._style_thread.join(timeout=3)
         if api._bae_thread and api._bae_thread.is_alive():
             api._bae_thread.join(timeout=3)
+        if api._sr_thread and api._sr_thread.is_alive():
+            api._sr_thread.join(timeout=2)
         if api._local_bae_thread and api._local_bae_thread.is_alive():
             api._local_bae_thread.join(timeout=3)
         api._cache.save()
