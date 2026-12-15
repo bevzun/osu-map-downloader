@@ -66,7 +66,7 @@ class RateLimiter:
 LIMITERS: dict[str, RateLimiter] = {
     "osu.direct": RateLimiter(100),
     "osu.ppy.sh": RateLimiter(60),
-    "osu.ppy.sh.osu": RateLimiter(150),
+    "osu.ppy.sh.osu": RateLimiter(60),
 }
 
 

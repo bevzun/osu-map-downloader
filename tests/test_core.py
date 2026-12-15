@@ -855,6 +855,50 @@ class TestPPCalculator(unittest.TestCase):
                 self.assertLess(results["EZ"]["ar"], results["NM"]["ar"])
                 self.assertEqual(results["NM"]["p"], 42)
 
+    def test_fetch_public_osu_prefers_osu_direct_before_ppy_fallback(self):
+        calc = pp_calc.PPCalculator()
+        valid_bytes = self._MINIMAL_OSU.encode("utf-8")
+
+        class _SimpleResp:
+            def __init__(self, status_code: int, content: bytes = b""):
+                self.status_code = status_code
+                self.content = content
+                self.headers = {}
+
+        # Case 1: osu.direct succeeds -> osu.ppy.sh is never called
+        called1: list[str] = []
+        sess1 = mock.MagicMock()
+
+        def get_direct_ok(url, **kwargs):
+            called1.append(url)
+            return _SimpleResp(200, valid_bytes)
+
+        sess1.get.side_effect = get_direct_ok
+        with mock.patch.object(pp_calc, "session", return_value=sess1), mock.patch.dict(
+            pp_calc.LIMITERS, {"osu.direct": None, "osu.ppy.sh.osu": None}
+        ):
+            res1 = calc._fetch_public_osu(123)
+        self.assertEqual(res1, valid_bytes)
+        self.assertEqual(called1, ["https://osu.direct/api/osu/123"])
+
+        # Case 2: osu.direct 404 -> falls back cleanly to osu.ppy.sh/osu/
+        called2: list[str] = []
+        sess2 = mock.MagicMock()
+
+        def get_fallback(url, **kwargs):
+            called2.append(url)
+            if "osu.direct" in url:
+                return _SimpleResp(404)
+            return _SimpleResp(200, valid_bytes)
+
+        sess2.get.side_effect = get_fallback
+        with mock.patch.object(pp_calc, "session", return_value=sess2), mock.patch.dict(
+            pp_calc.LIMITERS, {"osu.direct": None, "osu.ppy.sh.osu": None}
+        ):
+            res2 = calc._fetch_public_osu(123)
+        self.assertEqual(res2, valid_bytes)
+        self.assertEqual(called2, ["https://osu.direct/api/osu/123", "https://osu.ppy.sh/osu/123"])
+
 
 class TestStyleCalc(unittest.TestCase):
     @staticmethod

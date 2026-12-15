@@ -159,8 +159,8 @@ class PPCalculator:
 
     def _fetch_public_osu(self, beatmap_id: int, stop: threading.Event | None = None) -> bytes | None:
         urls = (
-            (f"https://osu.ppy.sh/osu/{beatmap_id}", LIMITERS.get("osu.ppy.sh.osu")),
             (f"https://osu.direct/api/osu/{beatmap_id}", LIMITERS.get("osu.direct")),
+            (f"https://osu.ppy.sh/osu/{beatmap_id}", LIMITERS.get("osu.ppy.sh.osu")),
         )
         for url, limiter in urls:
             if stop is not None and stop.is_set():
