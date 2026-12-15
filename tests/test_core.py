@@ -1076,5 +1076,138 @@ class TestBrandingAndWebBundle(unittest.TestCase):
             self.assertEqual(mod.get_html(), html)
 
 
+class TestCollections(unittest.TestCase):
+    def test_collection_db_binary_roundtrip_and_multibyte_uleb128(self):
+        from core import collections
+
+        long_name = "Колекція_" + ("абвгд" * 35)  # > 127 bytes UTF-8 -> 2-byte ULEB128
+        h1 = "a" * 32
+        h2 = "b" * 32
+        h3 = "0123456789abcdef" * 2
+        cols = [(long_name, [h1, h2]), ("bevzun", [h3]), ("Empty", [])]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "collection.db"
+            self.assertEqual(collections.read_collection_db(p), (collections.DEFAULT_DB_VERSION, []))
+            collections.write_collection_db(p, 20250101, cols)
+            ver, loaded = collections.read_collection_db(p)
+            self.assertEqual(ver, 20250101)
+            self.assertEqual(loaded, cols)
+
+    def test_merge_collection_dedup_and_replace(self):
+        from core import collections
+
+        h1, h2, h3 = "a" * 32, "b" * 32, "c" * 32
+        base = [("mrekk", [h1, h2])]
+        merged, added, total = collections.merge_collection(base, "mrekk", [h2.upper(), h3, "bad_hash", h3], replace=False)
+        self.assertEqual(added, 1)
+        self.assertEqual(total, 3)
+        self.assertEqual(merged[0], ("mrekk", [h1, h2, h3]))
+
+        replaced, added_r, total_r = collections.merge_collection(merged, "mrekk", [h3], replace=True)
+        self.assertEqual(added_r, 1)
+        self.assertEqual(total_r, 1)
+        self.assertEqual(replaced[0], ("mrekk", [h3]))
+
+    def test_extract_hashes_folder_and_osz_filtering(self):
+        import hashlib
+        import zipfile
+        from core import collections
+
+        osu_easy = b"osu file format v14\n[Metadata]\nBeatmapID:101\nBeatmapSetID:10\nVersion:Easy\n[HitObjects]\n"
+        osu_insane = b"osu file format v14\n[Metadata]\nBeatmapID:102\nBeatmapSetID:10\nVersion:Insane\n[HitObjects]\n"
+        osu_osz = b"osu file format v14\n[Metadata]\nBeatmapID:201\nBeatmapSetID:20\nVersion:Extra\n[HitObjects]\n"
+        osu_osz2 = b"osu file format v14\n[Metadata]\nBeatmapID:202\nBeatmapSetID:20\nVersion:Hard\n[HitObjects]\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            songs_dir = Path(tmp) / "Songs"
+            d10 = songs_dir / "10 Artist - Map"
+            d10.mkdir(parents=True)
+            (d10 / "easy.osu").write_bytes(osu_easy)
+            (d10 / "insane.osu").write_bytes(osu_insane)
+
+            with zipfile.ZipFile(songs_dir / "20 Artist - Two.osz", "w") as zf:
+                zf.writestr("extra.osu", osu_osz)
+                zf.writestr("hard.osu", osu_osz2)
+
+            specs = {
+                10: {"ids": {102}, "versions": {"insane"}},
+                20: {"ids": set(), "versions": {"extra"}},
+                99: {"ids": {999}, "versions": set()},
+            }
+            res_match = collections.extract_hashes_for_sets(songs_dir, specs, only_matching=True)
+            self.assertEqual(res_match["sets_found"], 2)
+            self.assertEqual(res_match["sets_missing"], 1)
+            self.assertEqual(
+                set(res_match["hashes"]),
+                {hashlib.md5(osu_insane).hexdigest(), hashlib.md5(osu_osz).hexdigest()},
+            )
+
+            res_all = collections.extract_hashes_for_sets(songs_dir, specs, only_matching=False)
+            self.assertEqual(len(res_all["hashes"]), 4)
+
+    def test_update_osu_collection_backups_and_running_guard(self):
+        from core import collections
+
+        osu_a = b"osu file format v14\n[Metadata]\nBeatmapID:301\nBeatmapSetID:30\nVersion:Nomod\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            osu_root = Path(tmp) / "osu!"
+            songs_dir = osu_root / "Songs"
+            d30 = songs_dir / "30 Artist - Song"
+            d30.mkdir(parents=True)
+            (d30 / "diff.osu").write_bytes(osu_a)
+            db_path = osu_root / "collection.db"
+            collections.write_collection_db(db_path, 20240101, [("Existing", ["f" * 32])])
+
+            with mock.patch.object(collections, "is_osu_running", return_value=True):
+                blocked = collections.update_osu_collection(songs_dir, "bevzun", {30: {"ids": {301}, "versions": set()}})
+                self.assertEqual(blocked, {"ok": False, "error": "osu_running"})
+
+            with mock.patch.object(collections, "is_osu_running", return_value=False):
+                ok = collections.update_osu_collection(songs_dir, "bevzun", {30: {"ids": {301}, "versions": set()}})
+                self.assertTrue(ok["ok"])
+                self.assertEqual(ok["added"], 1)
+                self.assertTrue((osu_root / "collection.db.orig.bak").is_file())
+                self.assertTrue((osu_root / "collection.db.bak").is_file())
+                ver, cols = collections.read_collection_db(db_path)
+                self.assertEqual(ver, 20240101)
+                self.assertEqual([c[0] for c in cols], ["Existing", "bevzun"])
+
+    def test_api_collection_info_and_create(self):
+        from core import collections
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_path = root / "appdata"
+            osu_root = root / "osu!"
+            songs_path = osu_root / "Songs"
+            data_path.mkdir()
+            d50 = songs_path / "50 Test - Song"
+            d50.mkdir(parents=True)
+            osu_50 = b"osu file format v14\n[Metadata]\nBeatmapID:501\nBeatmapSetID:50\nVersion:Hard\n"
+            (d50 / "hard.osu").write_bytes(osu_50)
+
+            with mock.patch.dict("os.environ", {"APPDATA": str(data_path)}), \
+                 mock.patch.object(main, "data_dir", return_value=data_path), \
+                 mock.patch.object(main.Library, "load_default", lambda self: None), \
+                 mock.patch.object(collections, "is_osu_running", return_value=False):
+                api = main.Api()
+                api._settings.set(songs_dir=str(songs_path))
+                with api._lib.lock:
+                    api._lib.source = {"kind": "player", "name": "Chocopafe"}
+                    api._lib.sets = {50: _make_set(50, diffs=[_make_diff(501, 4.2, 120, version="Hard", plays=3)])}
+                info = api.collection_info(_f())
+                self.assertEqual(info["default_name"], "Chocopafe")
+                self.assertEqual(info["have_matched_sets"], 1)
+                self.assertFalse(info["osu_running"])
+
+                api.set_auto_collection(True)
+                self.assertTrue(api.init()["auto_collection"])
+
+                created = api.create_collection("Chocopafe", _f(), scope="have_filtered", only_matching=True)
+                self.assertTrue(created["ok"])
+                self.assertEqual(created["total"], 1)
+                self.assertTrue((osu_root / "collection.db").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

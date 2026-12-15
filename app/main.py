@@ -14,6 +14,7 @@ if __package__ in (None, ""):
 
 import webview  # noqa: E402
 
+from core.collections import collection_db_path, is_osu_running, read_collection_db, update_osu_collection  # noqa: E402
 from core.downloader import Downloader, DownloadState  # noqa: E402
 from core.library import Library, MetaCache, read_json_gz, write_json_gz  # noqa: E402
 from core.osu_api import ApiError, OsuApi  # noqa: E402
@@ -53,6 +54,8 @@ class Api:
         self._size_thread: threading.Thread | None = None
         self._style_stop = threading.Event()
         self._style_thread: threading.Thread | None = None
+        self._last_dl_ids: set[int] = set()
+        self._auto_col_result: dict | None = None
         self._api_obj = None
         self._refresh_api()
         if not self._settings.get("songs_dir"):
@@ -98,6 +101,7 @@ class Api:
             "songs_ok": bool(d) and Path(d).is_dir(),
             "last_player": self._settings.get("last_player", ""),
             "filters": self._settings.get("filters"),
+            "auto_collection": bool(self._settings.get("auto_collection", False)),
             "source": self._lib.source,
             "total_sets": len(self._lib.sets),
             "player_style": self._lib.player_style(),
@@ -108,6 +112,10 @@ class Api:
 
     def save_filters(self, filters):
         self._settings.set(filters=filters)
+
+    def set_auto_collection(self, enabled):
+        self._settings.set(auto_collection=bool(enabled))
+        return True
 
     def save_key(self, client_id, secret):
         client_id, secret = str(client_id or "").strip(), str(secret or "").strip()
@@ -278,6 +286,8 @@ class Api:
                        "running": bool(self._style_thread and self._style_thread.is_alive())},
             "player_style": self._lib.player_style(),
             "download": self._dl.progress(),
+            "auto_collection": self._auto_col_result,
+            "last_dl_count": len(self._last_dl_ids),
         }
 
     def analyze_styles(self, filters, sort="plays"):
@@ -311,7 +321,46 @@ class Api:
     def stop_sizes(self):
         self._size_stop.set()
 
-    # ---------------------------------------------------------- download
+    # ---------------------------------------------------------- download & collections
+    def collection_info(self, filters=None):
+        self.rescan_songs()
+        d = self._songs_dir()
+        db_path = collection_db_path(d)
+        existing_names: list[str] = []
+        db_exists = False
+        if db_path and db_path.is_file():
+            db_exists = True
+            try:
+                _, cols = read_collection_db(db_path)
+                existing_names = [name for name, _ in cols]
+            except Exception:
+                existing_names = []
+        specs_all = self._lib.collection_specs(filters or {})
+        have_matched = sum(1 for sid in specs_all if sid in self._have)
+        last_dl = len(self._last_dl_ids & self._have)
+        default_name = (self._lib.source.get("name") or APP_AUTHOR).strip() or APP_AUTHOR
+        return {
+            "default_name": default_name,
+            "osu_running": is_osu_running(),
+            "db_path": str(db_path) if db_path else "",
+            "db_exists": db_exists,
+            "existing_names": existing_names,
+            "have_matched_sets": have_matched,
+            "last_dl_sets": last_dl,
+        }
+
+    def create_collection(self, name, filters=None, scope="have_filtered", only_matching=True, replace=False):
+        self.rescan_songs()
+        d = self._songs_dir()
+        f = filters or {}
+        if scope == "last_download":
+            target_ids = self._last_dl_ids & self._have
+            specs = self._lib.collection_specs(f, set_ids=target_ids)
+        else:
+            all_specs = self._lib.collection_specs(f)
+            specs = {sid: sp for sid, sp in all_specs.items() if sid in self._have}
+        return update_osu_collection(d, name, specs, only_matching=bool(only_matching), replace=bool(replace))
+
     def start_download(self, filters):
         d = self._songs_dir()
         if not d:
@@ -319,16 +368,34 @@ class Api:
         self.stop_sizes()
         self.stop_styles()
         self.rescan_songs()
-        items, total, f = self._lib.select(filters, self._have, self._blocked() - self._have)
+        filters_copy = dict(filters or {})
+        items, total, f = self._lib.select(filters_copy, self._have, self._blocked() - self._have)
         if not items:
             return {"ok": False, "error": "nothing"}
 
+        self._last_dl_ids = set()
+        self._auto_col_result = None
+
         def on_ok(sid: int):
             self._have.add(sid)
+            self._last_dl_ids.add(sid)
             with self._lib.lock:
                 self._lib.version += 1
 
-        ok = self._dl.start(items, d, f["video"], total, on_ok=on_ok)
+        def on_done(dl_ids: list[int], _cancelled: bool):
+            if not (self._settings.get("auto_collection") and dl_ids):
+                return
+            self.rescan_songs()
+            specs = self._lib.collection_specs(filters_copy)
+            target_specs = {sid: sp for sid, sp in specs.items() if sid in self._have}
+            if not target_specs:
+                target_specs = self._lib.collection_specs(filters_copy, set_ids=set(dl_ids) & self._have)
+            col_name = (self._lib.source.get("name") or APP_AUTHOR).strip() or APP_AUTHOR
+            self._auto_col_result = update_osu_collection(
+                d, col_name, target_specs, only_matching=True, replace=False
+            )
+
+        ok = self._dl.start(items, d, f["video"], total, on_ok=on_ok, on_done=on_done)
         return {"ok": ok, "count": len(items)}
 
     def pause(self):

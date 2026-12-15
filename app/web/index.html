@@ -142,6 +142,7 @@
         <label class="switch"><input type="checkbox" id="optVideo" checked><span></span><div><div data-t="video"></div><div class="small muted" data-t="video_hint"></div></div></label>
         <label class="switch"><input type="checkbox" id="optSkipHave" checked><span></span><div data-t="skip_have"></div></label>
         <label class="switch"><input type="checkbox" id="optPlayedOnly" checked><span></span><div><div data-t="played_only"></div><div class="small muted" data-t="played_only_hint"></div></div></label>
+        <label class="switch"><input type="checkbox" id="optAutoCollection"><span></span><div><div data-t="auto_collection"></div><div class="small muted" data-t="auto_collection_hint"></div></div></label>
       </div>
     </section>
   </aside>
@@ -160,7 +161,10 @@
         </div>
       </div>
       <div class="sum-side">
-        <button class="btn primary big" id="btnDownload">⬇ <span data-t="download"></span></button>
+        <div class="sum-actions">
+          <button class="btn ghost big" id="btnCollection">★ <span data-t="to_collection"></span></button>
+          <button class="btn primary big" id="btnDownload">⬇ <span data-t="download"></span></button>
+        </div>
         <div class="folder-line small">
           <span class="muted" data-t="folder"></span>:
           <span id="folderPath" class="path"></span>
@@ -189,6 +193,7 @@
       <div class="dl-current small" id="dlCurrent"></div>
       <div class="bar thin"><div id="dlCurBar"></div></div>
       <div class="dl-msg" id="dlMsg"></div>
+      <div class="dl-msg hidden" id="dlColMsg"></div>
       <div class="dl-log" id="dlLog"></div>
     </div>
 
@@ -282,6 +287,85 @@
       <p class="small muted" id="aboutCopy"></p>
       <p class="small muted" data-t="about_license"></p>
     </section>
+  </div>
+</div>
+
+<!-- ============ COLLECTION MODAL ============ -->
+<div class="modal hidden" id="collectionModal">
+  <div class="modal-box">
+    <div class="modal-head"><h2 data-t="col_modal_title"></h2><button class="x" id="btnCloseCol">✕</button></div>
+
+    <div id="colOsuWarn" class="col-warn hidden">
+      <span data-t="col_osu_running"></span>
+      <button class="btn ghost small" id="btnColRecheck" data-t="col_recheck"></button>
+    </div>
+
+    <section>
+      <h3 data-t="col_name_label"></h3>
+      <input id="colName" type="text" maxlength="80" autocomplete="off" spellcheck="false">
+      <div id="colExistsHint" class="small warn hidden" data-t="col_exists_hint"></div>
+    </section>
+
+    <section>
+      <h3 data-t="col_scope_label"></h3>
+      <div class="col-radio-group">
+        <label class="col-radio">
+          <input type="radio" name="colScope" value="have_filtered" checked>
+          <div>
+            <div data-t="col_scope_have"></div>
+            <div class="small muted" id="colCountHave"></div>
+          </div>
+        </label>
+        <label class="col-radio" id="colScopeLastWrap">
+          <input type="radio" name="colScope" value="last_download">
+          <div>
+            <div data-t="col_scope_last"></div>
+            <div class="small muted" id="colCountLast"></div>
+          </div>
+        </label>
+      </div>
+    </section>
+
+    <section>
+      <h3 data-t="col_diffs_label"></h3>
+      <div class="col-radio-group">
+        <label class="col-radio">
+          <input type="radio" name="colDiffs" value="matching" checked>
+          <div>
+            <div data-t="col_diffs_matching"></div>
+            <div class="small muted" data-t="col_diffs_matching_hint"></div>
+          </div>
+        </label>
+        <label class="col-radio">
+          <input type="radio" name="colDiffs" value="all">
+          <div>
+            <div data-t="col_diffs_all"></div>
+            <div class="small muted" data-t="col_diffs_all_hint"></div>
+          </div>
+        </label>
+      </div>
+    </section>
+
+    <section>
+      <h3 data-t="col_mode_label"></h3>
+      <div class="col-radio-group">
+        <label class="col-radio">
+          <input type="radio" name="colMode" value="merge" checked>
+          <span data-t="col_mode_merge"></span>
+        </label>
+        <label class="col-radio">
+          <input type="radio" name="colMode" value="replace">
+          <span data-t="col_mode_replace"></span>
+        </label>
+      </div>
+      <div class="path-box" id="colDbPath"></div>
+      <p class="small muted" data-t="col_backup_note"></p>
+    </section>
+
+    <div class="row">
+      <button class="btn primary" id="btnCreateCol" data-t="col_create_btn"></button>
+      <span id="colMsg" class="small"></span>
+    </div>
   </div>
 </div>
 

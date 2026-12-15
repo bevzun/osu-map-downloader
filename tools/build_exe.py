@@ -42,7 +42,8 @@ def build_nuitka() -> Path:
     if not default_list.is_file():
         raise FileNotFoundError(f"Missing default list: {default_list}")
 
-    nuitka_out = BUILD / "nuitka"
+    nuitka_out = BUILD / f"nuitka_{APP_VERSION}"
+    shutil.rmtree(nuitka_out, ignore_errors=True)
     nuitka_out.mkdir(parents=True, exist_ok=True)
     DIST.mkdir(parents=True, exist_ok=True)
 

@@ -890,6 +890,61 @@ select {
   gap: 8px;
 }
 
+.sum-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.col-warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  color: var(--warn);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.col-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.col-radio {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.col-radio:hover {
+  border-color: rgba(255, 102, 170, 0.45);
+}
+
+.col-radio.disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.col-radio input[type="radio"] {
+  width: auto;
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+
 .folder-line {
   display: flex;
   align-items: center;

@@ -570,6 +570,24 @@ class Library:
             total = sum(self.set_size(s, f["video"])[0] for s in todo)
             return [{"id": s["id"], "title": f"{s['artist']} - {s['title']}"} for s in todo], total, f
 
+    def collection_specs(self, raw: dict, set_ids: set[int] | None = None) -> dict[int, dict]:
+        """Return {set_id: {'ids': set[int], 'versions': set[str]}} for matching/played diffs."""
+        f = self.parse_filters(raw)
+        out: dict[int, dict] = {}
+        with self.lock:
+            for sid, s in self.sets.items():
+                if set_ids is not None:
+                    if sid not in set_ids:
+                        continue
+                elif not self.matches(s, f):
+                    continue
+                diffs = self.matching_diffs(s, f) or self._candidate_diffs(s, f)
+                out[sid] = {
+                    "ids": {int(d["id"]) for d in diffs if d.get("id")},
+                    "versions": {str(d["v"]).strip().lower() for d in diffs if d.get("v")},
+                }
+        return out
+
     def query(self, raw: dict, have: set[int], blocked: set[int] = frozenset(), sort: str = "plays",
               offset: int = 0, limit: int = 100) -> dict:
         f = self.parse_filters(raw)

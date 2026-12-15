@@ -61,6 +61,7 @@ DEFAULTS = {
     "songs_dir": "",
     "last_player": "",
     "filters": None,
+    "auto_collection": False,
 }
 
 

@@ -66,6 +66,9 @@
     mods: [],
     expanded: new Map(),
     playerStyle: null,
+    autoCollection: false,
+    colInfo: null,
+    lastAutoCol: null,
   };
 
   // ---------------------------------------------------------------- helpers
@@ -1236,20 +1239,44 @@
 
     updateRefineButton();
     renderStyleStatus();
-    renderDownloadPanel(st.download || {});
+    renderDownloadPanel(st.download || {}, st.auto_collection || null);
     renderSourceUI();
   }
 
-  function renderDownloadPanel(dl) {
+  function renderAutoCollectionMsg(res) {
+    const el = $("#dlColMsg");
+    if (!el) return;
+    if (!res) {
+      el.textContent = "";
+      el.className = "dl-msg hidden";
+      return;
+    }
+    if (res.ok) {
+      el.className = "dl-msg ok";
+      el.textContent = t("auto_col_done", { name: res.name, added: res.added, total: res.total });
+    } else if (res.error === "osu_running") {
+      el.className = "dl-msg warn";
+      el.textContent = t("auto_col_osu_running");
+    } else {
+      el.className = "dl-msg warn";
+      el.textContent = t("auto_col_failed");
+    }
+  }
+
+  function renderDownloadPanel(dl, autoCol) {
     state.dlRunning = Boolean(dl.running);
     state.dlPaused = Boolean(dl.paused);
+    state.lastAutoCol = autoCol || null;
 
     const show = Boolean(dl.running || dl.finished);
     $("#dlPanel").classList.toggle("hidden", !show);
     if (state.lastQuery) {
       $("#btnDownload").disabled = state.lastQuery.count === 0 || state.dlRunning;
     }
-    if (!show) return;
+    if (!show) {
+      renderAutoCollectionMsg(null);
+      return;
+    }
 
     $("#dlOk").textContent = String(dl.ok || 0);
     $("#dlFail").textContent = String(dl.failed || 0);
@@ -1299,6 +1326,7 @@
       msgEl.className = "dl-msg";
       msgEl.textContent = "";
     }
+    renderAutoCollectionMsg(dl.finished ? state.lastAutoCol : null);
 
     $("#btnPause").classList.toggle("hidden", !dl.running);
     $("#btnPause").textContent = dl.paused ? t("dl_resume") : t("dl_pause");
@@ -1378,6 +1406,49 @@
 
   function closeSettings() {
     $("#settingsModal").classList.add("hidden");
+  }
+
+  // ---------------------------------------------------------------- collection modal
+  function updateColExistsHint() {
+    const name = ($("#colName").value || "").trim().toLowerCase();
+    const existing = (state.colInfo && state.colInfo.existing_names) || [];
+    const exists = Boolean(name) && existing.some((x) => String(x).toLowerCase() === name);
+    $("#colExistsHint").classList.toggle("hidden", !exists);
+  }
+
+  function applyCollectionInfo(info, keepName = false) {
+    state.colInfo = info || {};
+    if (!keepName) {
+      $("#colName").value = info.default_name || "";
+    }
+    $("#colOsuWarn").classList.toggle("hidden", !info.osu_running);
+    $("#colCountHave").textContent = t("col_sets_count", { n: info.have_matched_sets || 0 });
+    const lastN = info.last_dl_sets || 0;
+    $("#colCountLast").textContent = t("col_sets_count", { n: lastN });
+    const lastRadio = $('input[name="colScope"][value="last_download"]');
+    if (lastRadio) {
+      lastRadio.disabled = lastN === 0;
+      if (lastN === 0 && lastRadio.checked) {
+        const haveRadio = $('input[name="colScope"][value="have_filtered"]');
+        if (haveRadio) haveRadio.checked = true;
+      }
+    }
+    $("#colScopeLastWrap").classList.toggle("disabled", lastN === 0);
+    $("#colDbPath").textContent = info.db_path || t("folder_missing");
+    updateColExistsHint();
+  }
+
+  async function openCollectionModal() {
+    $("#colMsg").textContent = "";
+    $("#colMsg").className = "small";
+    const info = await api().collection_info(getFilters());
+    applyCollectionInfo(info, false);
+    $("#collectionModal").classList.remove("hidden");
+    setTimeout(() => $("#colName").focus(), 40);
+  }
+
+  function closeCollectionModal() {
+    $("#collectionModal").classList.add("hidden");
   }
 
   // ---------------------------------------------------------------- wire events & boot
@@ -1472,6 +1543,10 @@
     $("#optVideo").addEventListener("change", () => scheduleFilterChange(40));
     $("#optSkipHave").addEventListener("change", () => scheduleFilterChange(40));
     $("#optPlayedOnly").addEventListener("change", () => scheduleFilterChange(40));
+    $("#optAutoCollection").addEventListener("change", async () => {
+      state.autoCollection = $("#optAutoCollection").checked;
+      await api().set_auto_collection(state.autoCollection);
+    });
     $("#sort").addEventListener("change", () => refreshQuery(true));
 
     $$("#globalMods .mod-btn").forEach((btn) => {
@@ -1556,6 +1631,63 @@
       if (e.key === "Escape" && !$("#settingsModal").classList.contains("hidden")) {
         closeSettings();
       }
+      if (e.key === "Escape" && !$("#collectionModal").classList.contains("hidden")) {
+        closeCollectionModal();
+      }
+    });
+
+    // Collection modal
+    $("#btnCollection").addEventListener("click", openCollectionModal);
+    $("#btnCloseCol").addEventListener("click", closeCollectionModal);
+    $("#collectionModal").addEventListener("click", (e) => {
+      if (e.target === $("#collectionModal")) closeCollectionModal();
+    });
+    $("#colName").addEventListener("input", updateColExistsHint);
+    $("#btnColRecheck").addEventListener("click", async () => {
+      const info = await api().collection_info(getFilters());
+      applyCollectionInfo(info, true);
+    });
+    $("#btnCreateCol").addEventListener("click", async () => {
+      const name = $("#colName").value.trim();
+      const msgEl = $("#colMsg");
+      if (!name) {
+        msgEl.className = "small bad";
+        msgEl.textContent = t("col_err_empty_name");
+        return;
+      }
+      const scopeEl = $('input[name="colScope"]:checked');
+      const diffsEl = $('input[name="colDiffs"]:checked');
+      const modeEl = $('input[name="colMode"]:checked');
+      const scope = scopeEl ? scopeEl.value : "have_filtered";
+      const onlyMatching = (diffsEl ? diffsEl.value : "matching") === "matching";
+      const replace = (modeEl ? modeEl.value : "merge") === "replace";
+
+      const btn = $("#btnCreateCol");
+      btn.disabled = true;
+      msgEl.className = "small muted";
+      msgEl.textContent = t("col_working");
+      try {
+        const res = await api().create_collection(name, getFilters(), scope, onlyMatching, replace);
+        if (res && res.ok) {
+          msgEl.className = "small ok";
+          msgEl.textContent = t("col_done", {
+            name: res.name,
+            added: res.added,
+            total: res.total,
+            found: res.sets_found,
+          });
+          const info = await api().collection_info(getFilters());
+          applyCollectionInfo(info, true);
+        } else {
+          const code = (res && res.error) || "unknown";
+          const colKey = "col_err_" + code;
+          const dict = (window.I18N && window.I18N[state.lang]) || {};
+          msgEl.className = "small bad";
+          msgEl.textContent = dict[colKey] !== undefined ? t(colKey) : errorText(code, res && res.detail);
+        }
+      } finally {
+        btn.disabled = false;
+      }
     });
 
     $("#btnOsuSettings").addEventListener("click", () => {
@@ -1633,6 +1765,8 @@
     state.source = info.source || { kind: "default", name: "" };
     state.totalSets = info.total_sets || 0;
     state.playerStyle = info.player_style || null;
+    state.autoCollection = Boolean(info.auto_collection);
+    $("#optAutoCollection").checked = state.autoCollection;
 
     applyFilters(info.filters);
     setActiveSourceTab(state.source.kind === "player" ? "player" : "default");

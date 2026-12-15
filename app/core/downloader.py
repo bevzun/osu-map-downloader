@@ -55,6 +55,7 @@ class Downloader:
         self.unpaused.set()
         self.lock = threading.Lock()
         self.on_ok = None
+        self.on_done = None
         self._reset_progress()
 
     def _reset_progress(self):
@@ -69,10 +70,11 @@ class Downloader:
         self._speed_samples: deque = deque(maxlen=50)
 
     # ---------- public API
-    def start(self, items: list[dict], folder: str, video: bool, est_bytes: int, on_ok=None):
+    def start(self, items: list[dict], folder: str, video: bool, est_bytes: int, on_ok=None, on_done=None):
         if self.thread and self.thread.is_alive():
             return False
         self.on_ok = on_ok
+        self.on_done = on_done
         self._reset_progress()
         self.stop.clear()
         self.unpaused.set()
@@ -129,6 +131,7 @@ class Downloader:
     def _run(self, items: list[dict], folder: Path, video: bool):
         folder.mkdir(parents=True, exist_ok=True)
         cool: dict[str, float] = {}
+        ok_ids: list[int] = []
         try:
             for i, it in enumerate(items):
                 if not self._pause_point():
@@ -140,6 +143,7 @@ class Downloader:
                     break
                 if result == "ok":
                     self.state.fails.pop(sid, None)
+                    ok_ids.append(sid)
                     if self.on_ok:
                         self.on_ok(sid)
                 elif result == "missing":
@@ -152,6 +156,11 @@ class Downloader:
                     self._log("fail", sid, title, result)
                 self.state.save()
         finally:
+            if self.on_done:
+                try:
+                    self.on_done(ok_ids, self.stop.is_set())
+                except Exception:
+                    pass
             self.p["current"] = None
             self.p["running"] = False
             self.p["finished"] = True
