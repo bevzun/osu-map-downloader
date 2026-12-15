@@ -6,6 +6,18 @@ All notable changes to **osu! Map Downloader** are documented in this file.
 
 ---
 
+## [v0.4.0] — 2026-12-15
+
+### Added
+- **Mod-aware beatmap filtering (BAE v2):**
+  - Filter beatmaps by effective **BPM** and **AR** under active mods (`NM` / `DT` / `HT` / `HR` / `EZ`).
+  - Filter by objective beatmap patterns (**Jumps**, **Doubles / Triples**, **Bursts**, **Streams**, **Tech / Rhythm**).
+  - Local background scanner indexing your installed `Songs/` into a versioned SQLite cache (`analysis_v2.sqlite`, zero network requests) plus an on-demand **“Analyze maps”** action.
+  - Objective pattern badges (`jumps`, `2×`, `3×`, `bursts`, `streams`, `max`, `spacing`) inside expanded osu!standard beatmap rows.
+- **Documentation:** Added interface preview screenshots and Telegram feedback channel link (`t.me/bevzun_osu`) to [`README.md`](README.md).
+
+---
+
 ## [v0.3.3] — 2026-12-15
 
 ### Added

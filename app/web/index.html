@@ -98,6 +98,45 @@
         <input type="range" min="0" max="600" step="15" value="600">
       </div>
 
+      <div class="num-filter-rows">
+        <div class="num-filter-row">
+          <label class="flabel" data-t="bpm_filter"></label>
+          <div class="row tight">
+            <input id="bpmMin" type="number" min="40" max="450" step="5" data-tp="ana_min_ph" class="num num-sm">
+            <span class="muted">–</span>
+            <input id="bpmMax" type="number" min="40" max="450" step="5" data-tp="ana_max_ph" class="num num-sm">
+          </div>
+        </div>
+        <div class="num-filter-row">
+          <label class="flabel" data-t="ar_filter"></label>
+          <div class="row tight">
+            <input id="arMin" type="number" min="0" max="11" step="0.1" data-tp="ana_min_ph" class="num num-sm">
+            <span class="muted">–</span>
+            <input id="arMax" type="number" min="0" max="11" step="0.1" data-tp="ana_max_ph" class="num num-sm">
+          </div>
+        </div>
+      </div>
+
+      <label class="flabel"><span data-t="pattern_label"></span><span class="fval" id="patternVal"></span></label>
+      <div class="chips" id="patternChips">
+        <button type="button" data-pattern="jumps" class="chip" data-t="pat_jumps"></button>
+        <button type="button" data-pattern="doubles_triples" class="chip" data-t="pat_doubles_triples"></button>
+        <button type="button" data-pattern="bursts" class="chip" data-t="pat_bursts"></button>
+        <button type="button" data-pattern="streams" class="chip" data-t="pat_streams"></button>
+        <button type="button" data-pattern="tech" class="chip" data-t="pat_tech"></button>
+      </div>
+      <div id="baeAnalyzeBox" class="style-analyze">
+        <div class="style-analyze-row small">
+          <span class="muted" id="baeCovText"></span>
+          <button type="button" class="link small hidden" id="btnAnalyzeBae"></button>
+        </div>
+        <div id="baeProgBox" class="style-prog hidden">
+          <div class="bar thin"><div id="baeBar"></div></div>
+          <div class="small muted" id="baeProgText"></div>
+        </div>
+        <div id="baeFilterHint" class="small muted hidden" data-t="bae_filter_hint"></div>
+      </div>
+
       <label class="flabel" data-t="status"></label>
       <div class="chips" id="statusChips">
         <button data-st="ranked" class="chip on st-ranked" data-t="st_ranked"></button>

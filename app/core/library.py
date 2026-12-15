@@ -13,6 +13,7 @@ from pathlib import Path
 
 import requests
 
+from .beatmap_features import PATTERN_KEYS, canonical_mods_str, matches_patterns
 from .net import LIMITERS, META_URL, MIRRORS, retry_after, session
 from .paths import data_dir, resource_dir
 from .style_calc import STYLE_KEYS, StyleCache, analyze_osu_style, classify_player_style, style_dict, style_matches
@@ -442,7 +443,7 @@ class Library:
 
     # ---------- filtering
     @staticmethod
-    def _diff_base_ok(d: dict, f: dict) -> bool:
+    def _diff_base_ok(d: dict, f: dict, bae_lookup: dict[int, dict] | None = None) -> bool:
         if d["m"] not in f["modes"]:
             return False
         lo, hi = f["sr"]
@@ -451,16 +452,43 @@ class Library:
         lo, hi = f["len"]
         if d["len"] < lo or (hi is not None and d["len"] > hi):
             return False
+        bpm_lo, bpm_hi = f.get("bpm") or (None, None)
+        ar_lo, ar_hi = f.get("ar") or (None, None)
+        if bpm_lo is not None or bpm_hi is not None or ar_lo is not None or ar_hi is not None:
+            if d["m"] != 0:
+                return False
+            bid = int(d.get("id") or 0)
+            rec = bae_lookup.get(bid) if (bae_lookup and bid) else None
+            if rec is None:
+                return False
+            attrs = rec.get("attributes") or {}
+            bpm_val = float(attrs.get("bpm", 0.0) or 0.0)
+            ar_val = float(attrs.get("ar", 0.0) or 0.0)
+            if bpm_lo is not None and bpm_val < bpm_lo:
+                return False
+            if bpm_hi is not None and bpm_val > bpm_hi:
+                return False
+            if ar_lo is not None and ar_val < ar_lo:
+                return False
+            if ar_hi is not None and ar_val > ar_hi:
+                return False
         return True
 
     @classmethod
-    def _diff_ok(cls, d: dict, f: dict) -> bool:
-        if not cls._diff_base_ok(d, f):
+    def _diff_ok(cls, d: dict, f: dict, bae_lookup: dict[int, dict] | None = None) -> bool:
+        if not cls._diff_base_ok(d, f, bae_lookup=bae_lookup):
             return False
         if f["styles"]:
             if d["m"] != 0:
                 return False
             if not style_matches(d.get("st"), f["styles"], f["style_min"]):
+                return False
+        if f.get("patterns"):
+            if d["m"] != 0:
+                return False
+            bid = int(d.get("id") or 0)
+            rec = bae_lookup.get(bid) if (bae_lookup and bid) else None
+            if not matches_patterns(rec, f["patterns"]):
                 return False
         return True
 
@@ -471,11 +499,11 @@ class Library:
             return [d for d in diffs if d.get("p", 0) > 0]
         return diffs
 
-    def base_matching_diffs(self, s: dict, f: dict) -> list[dict]:
-        return [d for d in self._candidate_diffs(s, f) if self._diff_base_ok(d, f)]
+    def base_matching_diffs(self, s: dict, f: dict, bae_lookup: dict[int, dict] | None = None) -> list[dict]:
+        return [d for d in self._candidate_diffs(s, f) if self._diff_base_ok(d, f, bae_lookup=bae_lookup)]
 
-    def matching_diffs(self, s: dict, f: dict) -> list[dict]:
-        return [d for d in self._candidate_diffs(s, f) if self._diff_ok(d, f)]
+    def matching_diffs(self, s: dict, f: dict, bae_lookup: dict[int, dict] | None = None) -> list[dict]:
+        return [d for d in self._candidate_diffs(s, f) if self._diff_ok(d, f, bae_lookup=bae_lookup)]
 
     def _set_meta_ok(self, s: dict, f: dict) -> bool:
         if STATUS_GROUP.get(s["status"], "graveyard") not in f["statuses"]:
@@ -488,11 +516,11 @@ class Library:
                 return False
         return True
 
-    def matches_base(self, s: dict, f: dict) -> bool:
-        return self._set_meta_ok(s, f) and bool(self.base_matching_diffs(s, f))
+    def matches_base(self, s: dict, f: dict, bae_lookup: dict[int, dict] | None = None) -> bool:
+        return self._set_meta_ok(s, f) and bool(self.base_matching_diffs(s, f, bae_lookup=bae_lookup))
 
-    def matches(self, s: dict, f: dict) -> bool:
-        return self._set_meta_ok(s, f) and bool(self.matching_diffs(s, f))
+    def matches(self, s: dict, f: dict, bae_lookup: dict[int, dict] | None = None) -> bool:
+        return self._set_meta_ok(s, f) and bool(self.matching_diffs(s, f, bae_lookup=bae_lookup))
 
     @staticmethod
     def _rep_style(diffs: list[dict]) -> list[int] | None:
@@ -539,18 +567,42 @@ class Library:
             hi = None if hi is None or float(hi) >= maxv else float(hi)
             return [lo, hi]
 
+        def opt_rng(v):
+            if not v or not isinstance(v, (list, tuple)):
+                return [None, None]
+            lo_raw, hi_raw = (list(v) + [None, None])[:2]
+            lo_val = None
+            hi_val = None
+            try:
+                if lo_raw not in (None, ""):
+                    lo_val = float(lo_raw)
+            except (TypeError, ValueError):
+                lo_val = None
+            try:
+                if hi_raw not in (None, ""):
+                    hi_val = float(hi_raw)
+            except (TypeError, ValueError):
+                hi_val = None
+            return [lo_val, hi_val]
+
         styles = {str(x).lower() for x in (raw.get("styles") or []) if str(x).lower() in STYLE_KEYS}
+        patterns = {str(x).lower() for x in (raw.get("patterns") or []) if str(x).lower() in PATTERN_KEYS}
         try:
             style_min = int(raw.get("style_min") or 45)
         except (TypeError, ValueError):
             style_min = 45
         style_min = max(20, min(90, style_min))
+        mods_str = canonical_mods_str(raw.get("mods"))[0]
 
         return {
             "modes": set(int(m) for m in raw.get("modes", [0, 1, 2, 3])),
             "statuses": set(raw.get("statuses", ["ranked", "loved", "qualified", "pending", "graveyard"])),
             "sr": rng(raw.get("sr"), 10),
             "len": rng(raw.get("len"), 600),
+            "bpm": opt_rng(raw.get("bpm")),
+            "ar": opt_rng(raw.get("ar")),
+            "patterns": patterns,
+            "mods": mods_str,
             "min_plays": int(raw.get("min_plays") or 0),
             "search": [w for w in str(raw.get("search") or "").lower().split() if w],
             "video": bool(raw.get("video", True)),
@@ -560,17 +612,17 @@ class Library:
             "style_min": style_min,
         }
 
-    def select(self, raw: dict, have: set[int], blocked: set[int]) -> tuple[list[dict], int, dict]:
+    def select(self, raw: dict, have: set[int], blocked: set[int], bae_lookup: dict[int, dict] | None = None) -> tuple[list[dict], int, dict]:
         """Sets to download (most played first), estimated total bytes, parsed filters."""
         f = self.parse_filters(raw)
         with self.lock:
-            todo = [s for s in self.sets.values() if self.matches(s, f)
+            todo = [s for s in self.sets.values() if self.matches(s, f, bae_lookup=bae_lookup)
                     and s["id"] not in blocked and not (f["skip_have"] and s["id"] in have)]
             todo.sort(key=lambda s: (-s.get("plays", 0), s["id"]))
             total = sum(self.set_size(s, f["video"])[0] for s in todo)
             return [{"id": s["id"], "title": f"{s['artist']} - {s['title']}"} for s in todo], total, f
 
-    def collection_specs(self, raw: dict, set_ids: set[int] | None = None) -> dict[int, dict]:
+    def collection_specs(self, raw: dict, set_ids: set[int] | None = None, bae_lookup: dict[int, dict] | None = None) -> dict[int, dict]:
         """Return {set_id: {'ids': set[int], 'versions': set[str]}} for matching/played diffs."""
         f = self.parse_filters(raw)
         out: dict[int, dict] = {}
@@ -579,9 +631,9 @@ class Library:
                 if set_ids is not None:
                     if sid not in set_ids:
                         continue
-                elif not self.matches(s, f):
+                elif not self.matches(s, f, bae_lookup=bae_lookup):
                     continue
-                diffs = self.matching_diffs(s, f) or self._candidate_diffs(s, f)
+                diffs = self.matching_diffs(s, f, bae_lookup=bae_lookup) or self._candidate_diffs(s, f)
                 out[sid] = {
                     "ids": {int(d["id"]) for d in diffs if d.get("id")},
                     "versions": {str(d["v"]).strip().lower() for d in diffs if d.get("v")},
@@ -589,25 +641,49 @@ class Library:
         return out
 
     def query(self, raw: dict, have: set[int], blocked: set[int] = frozenset(), sort: str = "plays",
-              offset: int = 0, limit: int = 100) -> dict:
+              offset: int = 0, limit: int = 100, bae_lookup: dict[int, dict] | None = None,
+              bae_analyzed_ids: set[int] | None = None) -> dict:
         f = self.parse_filters(raw)
+        bae_filter_active = bool(
+            f["patterns"]
+            or f["bpm"][0] is not None or f["bpm"][1] is not None
+            or f["ar"][0] is not None or f["ar"][1] is not None
+        )
+        known_bae = bae_analyzed_ids if bae_analyzed_ids is not None else (set(bae_lookup) if bae_lookup else set())
         with self.lock:
-            base_matched = [s for s in self.sets.values() if self.matches_base(s, f)]
-            if f["styles"]:
-                matched = [s for s in base_matched if self.matching_diffs(s, f)]
+            base_matched = [s for s in self.sets.values() if self.matches_base(s, f, bae_lookup=bae_lookup)]
+            if f["styles"] or f["patterns"]:
+                matched = [s for s in base_matched if self.matching_diffs(s, f, bae_lookup=bae_lookup)]
             else:
                 matched = base_matched
 
             style_eligible = 0
             style_analyzed = 0
             style_unanalyzed_diffs = 0
+            bae_eligible = 0
+            bae_analyzed = 0
+            bae_unanalyzed_diffs = 0
+            # When BPM/AR filter is active, measure BAE coverage over sets passing non-BAE base filters
+            cov_f = dict(f, bpm=[None, None], ar=[None, None], patterns=set()) if bae_filter_active else f
+            cov_sets = [s for s in self.sets.values() if self.matches_base(s, cov_f)] if bae_filter_active else base_matched
+
             for s in base_matched:
-                osu_diffs = [d for d in self.base_matching_diffs(s, f) if d.get("m") == 0]
+                osu_diffs = [d for d in self.base_matching_diffs(s, f, bae_lookup=bae_lookup) if d.get("m") == 0]
                 if osu_diffs:
                     style_eligible += 1
                     if any(d.get("st") for d in osu_diffs):
                         style_analyzed += 1
                     style_unanalyzed_diffs += sum(1 for d in osu_diffs if not d.get("st") and d.get("id"))
+
+            for s in cov_sets:
+                osu_diffs_c = [d for d in self.base_matching_diffs(s, cov_f) if d.get("m") == 0]
+                if osu_diffs_c:
+                    bae_eligible += 1
+                    if any(int(d["id"]) in known_bae for d in osu_diffs_c if d.get("id")):
+                        bae_analyzed += 1
+                    bae_unanalyzed_diffs += sum(
+                        1 for d in osu_diffs_c if d.get("id") and int(d["id"]) not in known_bae
+                    )
 
             have_n = sum(1 for s in matched if s["id"] in have)
             blocked_n = sum(1 for s in matched if s["id"] in blocked and s["id"] not in have)
@@ -619,14 +695,14 @@ class Library:
                 exact += ex
 
             def md(s):
-                return self.matching_diffs(s, f) or self._candidate_diffs(s, f)
+                return self.matching_diffs(s, f, bae_lookup=bae_lookup) or self._candidate_diffs(s, f)
 
             keyf = self._sort_key_fn(sort, md)
             shown = sorted(matched, key=keyf)[offset:offset + limit]
             items = []
             for s in shown:
                 n, ex = self.set_size(s, f["video"])
-                vis = self.matching_diffs(s, f)
+                vis = self.matching_diffs(s, f, bae_lookup=bae_lookup)
                 items.append({
                     "id": s["id"], "artist": s["artist"], "title": s["title"], "creator": s["creator"],
                     "status": s["status"], "video": s.get("video", False), "plays": s.get("plays", 0),
@@ -648,6 +724,10 @@ class Library:
                 "style_eligible": style_eligible,
                 "style_analyzed": style_analyzed,
                 "style_unanalyzed_diffs": style_unanalyzed_diffs,
+                "bae_eligible": bae_eligible,
+                "bae_analyzed": bae_analyzed,
+                "bae_unanalyzed_diffs": bae_unanalyzed_diffs,
+                "bae_filter_active": bae_filter_active,
                 "items": items,
                 "offset": offset,
             }

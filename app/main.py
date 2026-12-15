@@ -14,6 +14,8 @@ if __package__ in (None, ""):
 
 import webview  # noqa: E402
 
+from core.analysis_store import AnalysisStore, get_or_extract  # noqa: E402
+from core.beatmap_features import ANALYZER_VERSION, canonical_mods_str  # noqa: E402
 from core.collections import collection_db_path, is_osu_running, read_collection_db, update_osu_collection  # noqa: E402
 from core.downloader import Downloader, DownloadState  # noqa: E402
 from core.library import Library, MetaCache, read_json_gz, write_json_gz  # noqa: E402
@@ -59,6 +61,7 @@ class Api:
         self._state = DownloadState()
         self._dl = Downloader(self._state)
         self._pp = PPCalculator()
+        self._analysis_store = AnalysisStore(data_dir() / "analysis_v2.sqlite")
         self._have: set[int] = set()
         self._failed_import: set[int] = set()
         self._load = {"busy": False, "stage": "", "n": 0, "error": "", "detail": ""}
@@ -67,6 +70,14 @@ class Api:
         self._size_thread: threading.Thread | None = None
         self._style_stop = threading.Event()
         self._style_thread: threading.Thread | None = None
+        self._bae_stop = threading.Event()
+        self._bae_thread: threading.Thread | None = None
+        self._bae_lock = threading.Lock()
+        self._bae_run_id = 0
+        self._bae_done = 0
+        self._bae_total = 0
+        self._local_bae_stop = threading.Event()
+        self._local_bae_thread: threading.Thread | None = None
         self._last_dl_ids: set[int] = set()
         self._auto_col_result: dict | None = None
         self._updater = Updater()
@@ -80,6 +91,7 @@ class Api:
         try:
             self._lib.load_default()
             self._start_local_style_scan()
+            self._start_local_bae_scan()
         except Exception:
             traceback.print_exc()
         if self._settings.get("check_updates", True):
@@ -101,6 +113,68 @@ class Api:
 
     def _start_local_style_scan(self):
         self._lib.start_local_style_scan(self._pp, self._songs_dir())
+
+    def _start_local_bae_scan(self):
+        """Index installed Songs/ & osu_cache/ into analysis_v2.sqlite with zero network traffic."""
+        self._local_bae_stop.set()
+        songs_dir = self._songs_dir()
+        existing = self._analysis_store.analyzed_diff_ids(mods="NM", analyzer_version=ANALYZER_VERSION)
+        with self._lib.lock:
+            todo = [
+                (int(sid), int(d["id"]), d.get("v", ""))
+                for sid, s in self._lib.sets.items()
+                for d in s.get("diffs") or []
+                if d.get("m") == 0 and d.get("id") and int(d["id"]) not in existing
+            ]
+        if not todo:
+            return
+        stop = self._local_bae_stop = threading.Event()
+
+        def worker():
+            set_dirs_by_id: dict[int, list[Path]] = {}
+            if songs_dir:
+                root = Path(songs_dir)
+                if root.is_dir():
+                    import re
+                    rx = re.compile(r"^(\d+)(?:\s|$)")
+                    try:
+                        with os.scandir(root) as it:
+                            for e in it:
+                                if e.is_dir():
+                                    m = rx.match(e.name)
+                                    if m:
+                                        set_dirs_by_id.setdefault(int(m.group(1)), []).append(Path(e.path))
+                    except OSError:
+                        pass
+            updated = 0
+            for sid, bid, ver in todo:
+                if stop.is_set():
+                    break
+                try:
+                    raw = self._pp.get_osu_bytes(sid, bid, ver, None, fetch_remote=False)
+                except OSError:
+                    break
+                if raw is None and sid in set_dirs_by_id:
+                    raw = self._pp.find_in_set_dirs(set_dirs_by_id[sid], bid, ver)
+                    if raw is not None:
+                        self._pp._cache_osu_put(bid, raw)
+                if raw is None:
+                    continue
+                try:
+                    rec, hit = get_or_extract(self._analysis_store, raw, difficulty_id=bid, set_id=sid, mods="NM")
+                except Exception:
+                    continue
+                if rec is not None and not hit:
+                    updated += 1
+                    if updated % 30 == 0:
+                        with self._lib.lock:
+                            self._lib.version += 1
+            if updated:
+                with self._lib.lock:
+                    self._lib.version += 1
+
+        self._local_bae_thread = threading.Thread(target=worker, daemon=True)
+        self._local_bae_thread.start()
 
     # ---------------------------------------------------------- init / settings
     def init(self):
@@ -197,6 +271,7 @@ class Api:
             self._settings.set(songs_dir=str(path))
             self.rescan_songs()
             self._start_local_style_scan()
+            self._start_local_bae_scan()
         return self.init()
 
     def detect_folder(self):
@@ -205,6 +280,7 @@ class Api:
             self._settings.set(songs_dir=str(d))
             self.rescan_songs()
             self._start_local_style_scan()
+            self._start_local_bae_scan()
         return self.init()
 
     def rescan_songs(self):
@@ -229,8 +305,10 @@ class Api:
         self._load_stop.set()
         self.stop_sizes()
         self.stop_styles()
+        self.stop_bae()
         self._lib.load_default()
         self._start_local_style_scan()
+        self._start_local_bae_scan()
         return self._lib.source
 
     def load_player(self, name, force=False):
@@ -243,6 +321,7 @@ class Api:
             return {"ok": False, "error": "busy"}
         self.stop_sizes()
         self.stop_styles()
+        self.stop_bae()
         self._load_stop = threading.Event()
         self._load = {"busy": True, "stage": "user", "n": 0, "error": "", "detail": ""}
         threading.Thread(target=self._load_player, args=(name, force, self._load_stop), daemon=True).start()
@@ -270,6 +349,7 @@ class Api:
                 raise ApiError("cancelled")
             self._lib.load_player(user, entries)
             self._start_local_style_scan()
+            self._start_local_bae_scan()
             self._settings.set(last_player=user.get("username", name))
             self._load = {"busy": False, "stage": "done", "n": len(entries), "error": "", "detail": ""}
         except ApiError as e:
@@ -281,9 +361,39 @@ class Api:
             traceback.print_exc()
             self._load = {"busy": False, "stage": "error", "n": 0, "error": "unknown", "detail": str(e)}
 
+    def _bae_lookup_for_filters(self, filters) -> tuple[dict[int, dict] | None, set[int]]:
+        f = self._lib.parse_filters(filters)
+        mods_str = f["mods"]
+        analyzed_ids = self._analysis_store.analyzed_diff_ids(mods=mods_str, analyzer_version=ANALYZER_VERSION)
+        need_lookup = bool(
+            f["patterns"]
+            or f["bpm"][0] is not None or f["bpm"][1] is not None
+            or f["ar"][0] is not None or f["ar"][1] is not None
+        )
+        if not need_lookup:
+            return None, analyzed_ids
+        with self._lib.lock:
+            bids = [
+                int(d["id"])
+                for s in self._lib.sets.values()
+                for d in s.get("diffs") or []
+                if d.get("id") and d.get("m") == 0 and int(d["id"]) in analyzed_ids
+            ]
+        return self._analysis_store.get_many_latest(bids, mods=mods_str, analyzer_version=ANALYZER_VERSION), analyzed_ids
+
     # ---------------------------------------------------------- data
     def query(self, filters, sort="plays", offset=0, limit=60):
-        return self._lib.query(filters, self._have, self._blocked() - self._have, sort, int(offset), int(limit))
+        bae_lookup, bae_analyzed_ids = self._bae_lookup_for_filters(filters)
+        return self._lib.query(
+            filters,
+            self._have,
+            self._blocked() - self._have,
+            sort,
+            int(offset),
+            int(limit),
+            bae_lookup=bae_lookup,
+            bae_analyzed_ids=bae_analyzed_ids,
+        )
 
     def set_details(self, set_id, mods=None, filters=None, show_all=False):
         try:
@@ -302,15 +412,17 @@ class Api:
         total_diffs = len(snap["diffs"])
         diff_ok_fn = None
         if filters is not None:
+            bae_lookup, _ = self._bae_lookup_for_filters(filters)
             parsed = self._lib.parse_filters(filters)
             cand = self._lib._candidate_diffs(snap, parsed)
             cand_ids = {d.get("id") for d in cand}
-            diff_ok_fn = lambda d: (d.get("id") in cand_ids) and self._lib._diff_ok(d, parsed)
+            diff_ok_fn = lambda d: (d.get("id") in cand_ids) and self._lib._diff_ok(d, parsed, bae_lookup=bae_lookup)
             if not show_all:
-                filtered = self._lib.matching_diffs(snap, parsed)
+                filtered = self._lib.matching_diffs(snap, parsed, bae_lookup=bae_lookup)
                 if filtered:
                     snap["diffs"] = filtered
         norm_mods, diffs = self._pp.calculate_set(snap, mods or [], songs_dir=self._songs_dir(), diff_ok_fn=diff_ok_fn)
+        mods_str = canonical_mods_str(norm_mods)[0]
         if not norm_mods:
             saved_any = False
             for d in diffs:
@@ -320,6 +432,21 @@ class Api:
                     saved_any = True
             if saved_any:
                 self._lib.style_cache.save()
+        for d in diffs:
+            if d.get("m") != 0 or d.get("error") or not d.get("id"):
+                continue
+            bid = int(d["id"])
+            raw = self._pp.get_osu_bytes(snap["id"], bid, d.get("v", ""), self._songs_dir(), fetch_remote=False)
+            if raw is not None:
+                rec, _ = get_or_extract(self._analysis_store, raw, difficulty_id=bid, set_id=snap["id"], mods=norm_mods)
+            else:
+                rec = self._analysis_store.get_latest(bid, mods=mods_str, analyzer_version=ANALYZER_VERSION)
+            if rec is not None:
+                d["bae"] = {
+                    "mods": rec["mods"],
+                    "patterns": rec["patterns"],
+                    "attributes": rec["attributes"],
+                }
         return {
             "ok": True,
             "id": snap["id"],
@@ -331,6 +458,10 @@ class Api:
         }
 
     def status(self):
+        with self._bae_lock:
+            bae_done = self._bae_done
+            bae_total = self._bae_total
+            bae_running = bool(self._bae_thread and self._bae_thread.is_alive())
         return {
             "version": self._lib.version,
             "source": self._lib.source,
@@ -340,12 +471,82 @@ class Api:
                       "running": bool(self._size_thread and self._size_thread.is_alive())},
             "styles": {"done": self._lib.style_done, "total": self._lib.style_total,
                        "running": bool(self._style_thread and self._style_thread.is_alive())},
+            "bae": {"done": bae_done, "total": bae_total, "running": bae_running},
             "player_style": self._lib.player_style(),
             "download": self._dl.progress(),
             "auto_collection": self._auto_col_result,
             "last_dl_count": len(self._last_dl_ids),
             "update": self._updater.status(self._settings.get("skipped_version", "")),
         }
+
+    def analyze_bae(self, filters=None, mods=None, limit=200):
+        raw_f = dict(filters or {})
+        f = self._lib.parse_filters(raw_f)
+        mods_str = canonical_mods_str(mods if mods is not None else raw_f.get("mods"))[0]
+        # Scan base-matching sets (without active BPM/AR/pattern constraints) so users can populate unanalyzed maps
+        cov_f = dict(f, bpm=[None, None], ar=[None, None], patterns=set())
+        with self._lib.lock:
+            base_matched = [s for s in self._lib.sets.values() if self._lib.matches_base(s, cov_f)]
+            ordered = sorted(base_matched, key=self._lib._sort_key_fn("plays", lambda s: self._lib._candidate_diffs(s, cov_f)))
+            candidate_bids: list[tuple[int, int, str]] = []
+            seen: set[int] = set()
+            for s in ordered:
+                sid = int(s["id"])
+                for d in self._lib.base_matching_diffs(s, cov_f):
+                    bid = d.get("id")
+                    if d.get("m") == 0 and bid and int(bid) not in seen:
+                        seen.add(int(bid))
+                        candidate_bids.append((sid, int(bid), d.get("v", "")))
+
+        existing = self._analysis_store.analyzed_diff_ids(mods=mods_str, analyzer_version=ANALYZER_VERSION)
+        todo = [item for item in candidate_bids if item[1] not in existing][: max(1, int(limit or 200))]
+
+        with self._bae_lock:
+            prev_thread = self._bae_thread
+            self._bae_stop.set()
+            self._bae_run_id += 1
+            run_id = self._bae_run_id
+            self._bae_total = len(todo)
+            self._bae_done = 0
+            if not todo:
+                self._bae_thread = None
+                return 0
+            self._bae_stop = threading.Event()
+            stop = self._bae_stop
+
+        if prev_thread and prev_thread.is_alive():
+            prev_thread.join(timeout=2)
+
+        songs = self._songs_dir()
+
+        def worker():
+            for sid, bid, ver in todo:
+                if stop.is_set():
+                    break
+                raw = self._pp.get_osu_bytes(sid, bid, ver, songs, fetch_remote=True, save_disk=False, stop=stop)
+                if raw is not None and not stop.is_set():
+                    get_or_extract(self._analysis_store, raw, difficulty_id=bid, set_id=sid, mods=mods_str)
+                with self._bae_lock:
+                    if run_id == self._bae_run_id:
+                        self._bae_done += 1
+                        if self._bae_done % 25 == 0:
+                            with self._lib.lock:
+                                self._lib.version += 1
+            with self._bae_lock:
+                if run_id == self._bae_run_id:
+                    with self._lib.lock:
+                        self._lib.version += 1
+
+        t = threading.Thread(target=worker, daemon=True)
+        with self._bae_lock:
+            if run_id == self._bae_run_id:
+                self._bae_thread = t
+                t.start()
+        return len(todo)
+
+    def stop_bae(self):
+        with self._bae_lock:
+            self._bae_stop.set()
 
     def analyze_styles(self, filters, sort="plays"):
         self.stop_styles()
@@ -368,7 +569,8 @@ class Api:
 
     def refine_sizes(self, filters):
         self.stop_sizes()
-        items, _, f = self._lib.select(filters, self._have, self._blocked() - self._have)
+        bae_lookup, _ = self._bae_lookup_for_filters(filters)
+        items, _, f = self._lib.select(filters, self._have, self._blocked() - self._have, bae_lookup=bae_lookup)
         ids = [i["id"] for i in items]
         self._size_stop = threading.Event()
         self._size_thread = threading.Thread(target=self._lib.refine_sizes, args=(ids, f["video"], self._size_stop), daemon=True)
@@ -392,7 +594,8 @@ class Api:
                 existing_names = [name for name, _ in cols]
             except Exception:
                 existing_names = []
-        specs_all = self._lib.collection_specs(filters or {})
+        bae_lookup, _ = self._bae_lookup_for_filters(filters or {})
+        specs_all = self._lib.collection_specs(filters or {}, bae_lookup=bae_lookup)
         have_matched = sum(1 for sid in specs_all if sid in self._have)
         last_dl = len(self._last_dl_ids & self._have)
         default_name = (self._lib.source.get("name") or APP_AUTHOR).strip() or APP_AUTHOR
@@ -414,7 +617,8 @@ class Api:
             target_ids = self._last_dl_ids & self._have
             specs = self._lib.collection_specs(f, set_ids=target_ids)
         else:
-            all_specs = self._lib.collection_specs(f)
+            bae_lookup, _ = self._bae_lookup_for_filters(f)
+            all_specs = self._lib.collection_specs(f, bae_lookup=bae_lookup)
             specs = {sid: sp for sid, sp in all_specs.items() if sid in self._have}
         return update_osu_collection(d, name, specs, only_matching=bool(only_matching), replace=bool(replace))
 
@@ -426,7 +630,8 @@ class Api:
         self.stop_styles()
         self.rescan_songs()
         filters_copy = dict(filters or {})
-        items, total, f = self._lib.select(filters_copy, self._have, self._blocked() - self._have)
+        bae_lookup, _ = self._bae_lookup_for_filters(filters_copy)
+        items, total, f = self._lib.select(filters_copy, self._have, self._blocked() - self._have, bae_lookup=bae_lookup)
         if not items:
             return {"ok": False, "error": "nothing"}
 
@@ -490,15 +695,22 @@ def main():
 
     def on_closing():
         api._load_stop.set()
+        api._local_bae_stop.set()
         api.stop_sizes()
         api.stop_styles()
+        api.stop_bae()
         api._dl.cancel()
         api._updater.cancel()
         api._lib.stop_background()
         if api._style_thread and api._style_thread.is_alive():
             api._style_thread.join(timeout=3)
+        if api._bae_thread and api._bae_thread.is_alive():
+            api._bae_thread.join(timeout=3)
+        if api._local_bae_thread and api._local_bae_thread.is_alive():
+            api._local_bae_thread.join(timeout=3)
         api._cache.save()
         api._lib.style_cache.save()
+        api._analysis_store.close()
 
     window.events.closing += on_closing
     debug = (not is_compiled()) and ("--debug" in sys.argv)

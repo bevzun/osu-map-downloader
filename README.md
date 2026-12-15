@@ -16,18 +16,35 @@
 
 ---
 
+## Попередній перегляд
+
+| Головне вікно та фільтри (`UA`) | Розгорнута картка (`DT`, `PP`, патерни) | Створення колекцій (`collection.db`) |
+|---|---|---|
+| ![Головне вікно та фільтри](docs/screenshots/01-main-filters.png) | ![Розгорнута картка з PP і патернами](docs/screenshots/02-expanded-card.png) | ![Модальне вікно колекцій osu!](docs/screenshots/03-collection-modal.png) |
+
+---
+
+## Відгуки та пропозиції
+
+Маєш ідею нової фічі, знайшов баг чи хочеш поділитися фідбеком?
+
+- **Telegram-канал автора:** **[t.me/bevzun_osu](https://t.me/bevzun_osu)** *(залишай коментарі та пропозиції під постом)*
+- **GitHub:** [Issues](https://github.com/bevzun/osu-map-downloader/issues) · [Releases](https://github.com/bevzun/osu-map-downloader/releases)
+
+---
+
 ## Можливості
 
 - **Два режими джерела:**
   - *Карти автора* — вбудована база (8 471 сет) працює миттєво й без реєстрації.
   - *Будь-який гравець* — введення ніку або посилання на профіль osu! (через твій особистий безкоштовний osu! OAuth ключ).
 - **Детальні фільтри:**
-  - Режим гри (`osu!`, `taiko`, `catch`, `mania`), діапазон зірок, довжина, статус карти (`Ranked`, `Loved`, `Qualified`, `Pending/WIP`, `Graveyard`), мінімальна кількість ігор, пошук за назвою/артистом/мапером.
+  - Режим гри (`osu!`, `taiko`, `catch`, `mania`), діапазон зірок, довжина, **BPM і AR (з урахуванням активних модів)**, **об'єктивні патерни (`Джампи`, `Дабли / тріпли`, `Берсти`, `Стріми`, `Техніка / ритм`)**, статус карти (`Ranked`, `Loved`, `Qualified`, `Pending/WIP`, `Graveyard`), мінімальна кількість ігор, пошук за назвою/артистом/мапером.
   - Перемикач **«Тільки зіграні складності»** — приховує чужі дифи, які гравець не грав.
   - Опції: качати з відео / без відео, пропускати вже наявні в `Songs/`, очистка списку недоступних.
 - **Розгорнута картка кожної карти + локальний PP-калькулятор (`rosu-pp-py`):**
-  - Натисни на будь-яку карту, щоб розгорнути всі складності, побачити **PP** за `95% / 98% / 99% / 100%`, `CS / AR / OD / HP / BPM` і довжину.
-  - **Моди (`NM / HD / HR / DT / EZ / HT / FL`)** — глобально або окремо на картку, з перерахунком star rating і потенційного PP.
+  - Натисни на будь-яку карту, щоб розгорнути всі складності, побачити **PP** за `95% / 98% / 99% / 100%`, `CS / AR / OD / HP / BPM`, довжину та **об'єктивні патерни карти** (`джампи`, `2×`, `3×`, `берсти`, `стріми`, `спейсінг`).
+  - **Моди (`NM / HD / HR / DT / EZ / HT / FL`)** — глобально або окремо на картку, з перерахунком star rating, потенційного PP і характеристик під фільтр.
 - **Аналізатор стилю карти (`Aim / Streams / Technical / Hybrid`):**
   - Аналізує `.osu` локально або дотягує з дзеркал і фільтрує/сортує карти за стилем.
   - Формує оцінку стилю гравця (бейдж і відсоткова розбивка біля ніку).
@@ -41,7 +58,7 @@
   - Багатодзеркальне завантаження (`osu.direct → nerinyan → beatconnect → sayobot`) з паузою, продовженням і скасуванням.
 - **Локальна безпека:**
   - Твій osu! OAuth `Client Secret` шифрується **Windows DPAPI** і зберігається лише на твоєму ПК.
-- **Мови інтерфейсу:** українська (`UA`, за замовчуванням), англійська (`EN`) та російська (`RU`).
+- **Мови інтерфейсу:** українська (`UA`, за замовчуванням), англійська (`EN`) та російська (`RU`), з окремими перекладеними чейнджлогами ([`CHANGELOG.md`](CHANGELOG.md), [`CHANGELOG.en.md`](CHANGELOG.en.md), [`CHANGELOG.ru.md`](CHANGELOG.ru.md)).
 
 ---
 
@@ -76,14 +93,14 @@ python -m venv .venv
 Запуск юніт-тестів:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests/test_core.py -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 ---
 
 ## English Summary
 
-**osu! Map Downloader** is a Windows desktop utility (`Python` + `pywebview`) that downloads **only beatmaps a specific player has actually played** on Bancho (`Most Played`), instead of random bloat packs. Works as both a personal `Songs/` backup tool (everything you played since account creation) and a curated discovery tool, with a built-in **8,471-map** starter pack, local `rosu-pp-py` PP & mod calculation (`NM/HD/HR/DT/EZ/HT/FL`), `Aim / Streams / Technical` map & player style analysis, calibrated size estimation, multi-mirror downloading, and DPAPI-encrypted local API credentials.
+**osu! Map Downloader** is a Windows desktop utility (`Python` + `pywebview`) that downloads **only beatmaps a specific player has actually played** on Bancho (`Most Played`), instead of random bloat packs. Works as both a personal `Songs/` backup tool (everything you played since account creation) and a curated discovery tool, with a built-in **8,471-map** starter pack, local `rosu-pp-py` PP & mod calculation (`NM/HD/HR/DT/EZ/HT/FL`), mod-aware BPM / AR / objective pattern filters (`jumps`, `doubles/triples`, `bursts`, `streams`, `tech`), `Aim / Streams / Technical` style analysis, `collection.db` export, calibrated size estimation, multi-mirror downloading, and DPAPI-encrypted local API credentials. Feedback & suggestions: **[t.me/bevzun_osu](https://t.me/bevzun_osu)**.
 
 ---
 

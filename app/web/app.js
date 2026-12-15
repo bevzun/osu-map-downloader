@@ -231,6 +231,7 @@
 
     updateDualLabels();
     updateStyleFilterUI();
+    updatePatternFilterUI();
     renderBrand();
     renderGlobalMods();
     renderFolderInfo();
@@ -409,20 +410,48 @@
     }
   }
 
+  function updatePatternFilterUI() {
+    const active = $$("#patternChips .chip.on").map((b) => b.dataset.pattern);
+    const valEl = $("#patternVal");
+    if (!valEl) return;
+    if (!active.length) {
+      valEl.textContent = t("any");
+    } else {
+      valEl.textContent = active.map((k) => t("pat_" + k)).join(" / ");
+    }
+  }
+
+  function hasBaeFilter() {
+    if ($$("#patternChips .chip.on").length > 0) return true;
+    return optNum("#bpmMin") !== null || optNum("#bpmMax") !== null || optNum("#arMin") !== null || optNum("#arMax") !== null;
+  }
+
+  function optNum(id) {
+    const raw = ($(id)?.value || "").trim();
+    if (!raw) return null;
+    const v = Number(raw);
+    return Number.isFinite(v) ? v : null;
+  }
+
   // ---------------------------------------------------------------- filters
   function getFilters() {
     const modes = $$("#modeChips .chip.on").map((b) => parseInt(b.dataset.mode, 10));
     const statuses = $$("#statusChips .chip.on").map((b) => b.dataset.st);
     const styles = $$("#styleChips .chip.on").map((b) => b.dataset.style);
+    const patterns = $$("#patternChips .chip.on").map((b) => b.dataset.pattern);
     const [srLo, srHi] = srSlider.get();
     const [lenLo, lenHi] = lenSlider.get();
     return {
       modes,
       statuses,
       styles,
+      patterns,
+      mods: state.mods.length ? state.mods.join("") : "NM",
       style_min: parseInt($("#styleMin").value || "45", 10) || 45,
       sr: [srLo, srHi >= 10 ? null : srHi],
       len: [lenLo, lenHi >= 600 ? null : lenHi],
+      bpm: [optNum("#bpmMin"), optNum("#bpmMax")],
+      ar: [optNum("#arMin"), optNum("#arMax")],
       min_plays: Math.max(0, parseInt($("#minPlays").value || "0", 10) || 0),
       search: $("#search").value || "",
       video: $("#optVideo").checked,
@@ -436,11 +465,14 @@
     const modes = new Set((cfg.modes || [0, 1, 2, 3]).map(Number));
     const statuses = new Set(cfg.statuses || ["ranked", "loved", "qualified", "pending", "graveyard"]);
     const styles = new Set(cfg.styles || []);
+    const patterns = new Set(cfg.patterns || []);
     $$("#modeChips .chip").forEach((b) => b.classList.toggle("on", modes.has(Number(b.dataset.mode))));
     $$("#statusChips .chip").forEach((b) => b.classList.toggle("on", statuses.has(b.dataset.st)));
     $$("#styleChips .chip").forEach((b) => b.classList.toggle("on", styles.has(b.dataset.style)));
+    $$("#patternChips .chip").forEach((b) => b.classList.toggle("on", patterns.has(b.dataset.pattern)));
     $("#styleMin").value = String(cfg.style_min != null ? cfg.style_min : 45);
     updateStyleFilterUI();
+    updatePatternFilterUI();
 
     const srLo = cfg.sr && cfg.sr[0] != null ? Number(cfg.sr[0]) : 0;
     const srHi = cfg.sr && cfg.sr[1] != null ? Number(cfg.sr[1]) : 10;
@@ -449,6 +481,11 @@
     const lenLo = cfg.len && cfg.len[0] != null ? Number(cfg.len[0]) : 0;
     const lenHi = cfg.len && cfg.len[1] != null ? Number(cfg.len[1]) : 600;
     lenSlider.set(lenLo, lenHi);
+
+    $("#bpmMin").value = cfg.bpm && cfg.bpm[0] != null ? String(cfg.bpm[0]) : "";
+    $("#bpmMax").value = cfg.bpm && cfg.bpm[1] != null ? String(cfg.bpm[1]) : "";
+    $("#arMin").value = cfg.ar && cfg.ar[0] != null ? String(cfg.ar[0]) : "";
+    $("#arMax").value = cfg.ar && cfg.ar[1] != null ? String(cfg.ar[1]) : "";
 
     $("#minPlays").value = String(cfg.min_plays ?? 0);
     $("#search").value = cfg.search ?? "";
@@ -528,6 +565,41 @@
     $("#btnDownload").disabled = res.count === 0 || state.dlRunning;
     updateRefineButton();
     renderStyleStatus();
+    renderBaeStatus();
+  }
+
+  function renderBaeStatus() {
+    const res = state.lastQuery;
+    const st = state.lastStatus && state.lastStatus.bae;
+    const covEl = $("#baeCovText");
+    const btn = $("#btnAnalyzeBae");
+    const progBox = $("#baeProgBox");
+    const hintEl = $("#baeFilterHint");
+    if (!covEl || !btn || !progBox) return;
+
+    const eligible = (res && res.bae_eligible) || 0;
+    const analyzed = (res && res.bae_analyzed) || 0;
+    const unanalyzed = (res && res.bae_unanalyzed_diffs) || 0;
+    covEl.textContent = eligible > 0 ? t("bae_cov", { a: analyzed, b: eligible }) : "";
+    if (hintEl) hintEl.classList.toggle("hidden", !(hasBaeFilter() && unanalyzed > 0));
+
+    if (st && st.running) {
+      btn.classList.remove("hidden");
+      btn.textContent = t("stop");
+      progBox.classList.remove("hidden");
+      const total = Math.max(1, st.total || 0);
+      const pct = Math.min(100, ((st.done || 0) / total) * 100);
+      $("#baeBar").style.width = `${pct.toFixed(1)}%`;
+      $("#baeProgText").textContent = t("bae_analyzing", { done: st.done || 0, total: st.total || 0 });
+    } else {
+      progBox.classList.add("hidden");
+      if (unanalyzed > 0) {
+        btn.classList.remove("hidden");
+        btn.textContent = t("bae_analyze");
+      } else {
+        btn.classList.add("hidden");
+      }
+    }
   }
 
   function renderStyleStatus() {
@@ -596,6 +668,7 @@
       const empty = document.createElement("div");
       empty.className = "empty-state";
       const hasStyleFilter = $$("#styleChips .chip.on").length > 0;
+      const baeFilter = hasBaeFilter();
       const res = state.lastQuery;
       if (hasStyleFilter && res && (res.style_unanalyzed_diffs || 0) > 0) {
         const msg = document.createElement("div");
@@ -609,6 +682,22 @@
           actBtn.textContent = t("style_analyze");
           actBtn.addEventListener("click", async () => {
             await api().analyze_styles(getFilters(), $("#sort").value || "plays");
+            await pollStatus();
+          });
+          empty.appendChild(actBtn);
+        }
+      } else if (baeFilter && res && (res.bae_unanalyzed_diffs || 0) > 0) {
+        const msg = document.createElement("div");
+        msg.textContent = t("bae_empty_hint", { a: res.bae_analyzed || 0, b: res.bae_eligible || 0 });
+        empty.appendChild(msg);
+        const baeRunning = state.lastStatus?.bae?.running;
+        if (!baeRunning) {
+          const actBtn = document.createElement("button");
+          actBtn.type = "button";
+          actBtn.className = "btn primary small empty-action";
+          actBtn.textContent = t("bae_analyze");
+          actBtn.addEventListener("click", async () => {
+            await api().analyze_bae(getFilters(), state.mods.length ? state.mods.join("") : "NM", 200);
             await pollStatus();
           });
           empty.appendChild(actBtn);
@@ -896,6 +985,26 @@
       mid.append(titleRow, stats);
       const diffStyleBar = createStyleBar(d.style || d.st, true);
       if (diffStyleBar) mid.appendChild(diffStyleBar);
+      if (d.bae && d.bae.patterns) {
+        const pat = d.bae.patterns;
+        const pBox = document.createElement("div");
+        pBox.className = "bae-pills";
+        const tags = [];
+        if (pat.jumps) tags.push(t("ana_pat_jumps", { n: pat.jumps }));
+        if (pat.doubles) tags.push(t("ana_pat_doubles", { n: pat.doubles }));
+        if (pat.triples) tags.push(t("ana_pat_triples", { n: pat.triples }));
+        if (pat.bursts) tags.push(t("ana_pat_bursts", { n: pat.bursts }));
+        if (pat.streams) tags.push(t("ana_pat_streams", { n: pat.streams }));
+        if (pat.longest_stream >= 4) tags.push(t("ana_pat_maxst", { n: pat.longest_stream }));
+        if (pat.jump_spacing_norm_p50 > 0) tags.push(t("ana_pat_spacing", { n: pat.jump_spacing_norm_p50 }));
+        tags.forEach((lbl) => {
+          const sp = document.createElement("span");
+          sp.className = "bae-pill";
+          sp.textContent = lbl;
+          pBox.appendChild(sp);
+        });
+        if (tags.length) mid.appendChild(pBox);
+      }
 
       const ppGroup = document.createElement("div");
       ppGroup.className = "pp-group";
@@ -1251,6 +1360,7 @@
 
     updateRefineButton();
     renderStyleStatus();
+    renderBaeStatus();
     renderDownloadPanel(st.download || {}, st.auto_collection || null);
     renderUpdateBanner(st.update || null);
     renderSourceUI();
@@ -1624,8 +1734,29 @@
       await pollStatus();
     });
 
+    $$("#patternChips .chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        chip.classList.toggle("on");
+        updatePatternFilterUI();
+        scheduleFilterChange(60);
+      });
+    });
+
+    $("#btnAnalyzeBae").addEventListener("click", async () => {
+      if (state.lastStatus?.bae?.running) {
+        await api().stop_bae();
+      } else {
+        await api().analyze_bae(getFilters(), state.mods.length ? state.mods.join("") : "NM", 200);
+      }
+      await pollStatus();
+    });
+
     // Inputs & toggles
     $("#minPlays").addEventListener("input", () => scheduleFilterChange(150));
+    $("#bpmMin").addEventListener("input", () => scheduleFilterChange(150));
+    $("#bpmMax").addEventListener("input", () => scheduleFilterChange(150));
+    $("#arMin").addEventListener("input", () => scheduleFilterChange(150));
+    $("#arMax").addEventListener("input", () => scheduleFilterChange(150));
     $("#search").addEventListener("input", () => scheduleFilterChange(150));
     $("#optVideo").addEventListener("change", () => scheduleFilterChange(40));
     $("#optSkipHave").addEventListener("change", () => scheduleFilterChange(40));
@@ -1643,6 +1774,9 @@
         for (const [sid, entry] of state.expanded.entries()) {
           entry.mods = null;
           loadSetDetails(sid);
+        }
+        if (hasBaeFilter()) {
+          refreshQuery(true);
         }
       });
     });
