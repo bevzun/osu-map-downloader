@@ -98,6 +98,25 @@
         <input type="range" min="0" max="600" step="15" value="600">
       </div>
 
+      <div class="num-filter-grid">
+        <div>
+          <label class="flabel" data-t="bpm_filter"></label>
+          <div class="row tight">
+            <input id="bpmMin" type="number" min="40" max="450" step="5" data-tp="ana_min_ph" class="num num-sm">
+            <span class="muted">–</span>
+            <input id="bpmMax" type="number" min="40" max="450" step="5" data-tp="ana_max_ph" class="num num-sm">
+          </div>
+        </div>
+        <div>
+          <label class="flabel" data-t="ar_filter"></label>
+          <div class="row tight">
+            <input id="arMin" type="number" min="0" max="11" step="0.1" data-tp="ana_min_ph" class="num num-sm">
+            <span class="muted">–</span>
+            <input id="arMax" type="number" min="0" max="11" step="0.1" data-tp="ana_max_ph" class="num num-sm">
+          </div>
+        </div>
+      </div>
+
       <label class="flabel" data-t="status"></label>
       <div class="chips" id="statusChips">
         <button data-st="ranked" class="chip on st-ranked" data-t="st_ranked"></button>
@@ -162,6 +181,7 @@
       </div>
       <div class="sum-side">
         <div class="sum-actions">
+          <button class="btn ghost big" id="btnAnalysis">📊 <span data-t="ana_open_btn"></span></button>
           <button class="btn ghost big" id="btnCollection">★ <span data-t="to_collection"></span></button>
           <button class="btn primary big" id="btnDownload">⬇ <span data-t="download"></span></button>
         </div>
@@ -373,6 +393,120 @@
     <div class="row">
       <button class="btn primary" id="btnCreateCol" data-t="col_create_btn"></button>
       <span id="colMsg" class="small"></span>
+    </div>
+  </div>
+</div>
+
+<!-- ============ ANALYSIS MODAL (BAE v2) ============ -->
+<div class="modal hidden" id="analysisModal">
+  <div class="modal-box modal-wide">
+    <div class="modal-head"><h2 data-t="ana_modal_title"></h2><button class="x" id="btnCloseAna">✕</button></div>
+
+    <div class="tabs ana-tabs" id="anaTabs">
+      <button type="button" data-tab="profile" class="active" data-t="ana_tab_profile"></button>
+      <button type="button" data-tab="compare" data-t="ana_tab_compare"></button>
+      <button type="button" data-tab="similar" data-t="ana_tab_similar"></button>
+    </div>
+
+    <!-- TAB 1: Profile Preferences vs Skills -->
+    <div id="anaPaneProfile" class="ana-pane">
+      <div class="row wrap">
+        <button class="btn primary small" id="btnRunBae" data-t="ana_run_btn"></button>
+        <button class="btn ghost small" id="btnSaveProf" data-t="ana_save_profile"></button>
+        <select id="anaModSel" class="ana-sel">
+          <option value="NM">NM</option>
+          <option value="HD">HD</option>
+          <option value="HR">HR</option>
+          <option value="DT">DT</option>
+          <option value="HDDT">HDDT</option>
+          <option value="EZ">EZ</option>
+          <option value="HT">HT</option>
+        </select>
+        <span id="anaProfMsg" class="small"></span>
+      </div>
+      <div id="anaProgBox" class="style-prog hidden">
+        <div class="bar thin"><div id="anaBar"></div></div>
+        <div class="small muted" id="anaProgText"></div>
+      </div>
+      <div id="anaCovText" class="small muted"></div>
+      <div id="anaHistWarn" class="notice small hidden" data-t="ana_hist_warn"></div>
+      <div id="anaPrefSkillGrid" class="ana-grid"></div>
+      <section>
+        <h3 data-t="ana_saved_list"></h3>
+        <div id="anaSavedList" class="ana-saved-list"></div>
+      </section>
+    </div>
+
+    <!-- TAB 2: Profile Comparison & Missing-Map Recommendations -->
+    <div id="anaPaneCompare" class="ana-pane hidden">
+      <div class="ana-form-grid">
+        <label class="small"><span data-t="ana_cmp_a"></span>
+          <select id="cmpProfA" class="ana-sel-full"></select>
+        </label>
+        <label class="small"><span data-t="ana_cmp_b"></span>
+          <select id="cmpProfB" class="ana-sel-full"></select>
+        </label>
+        <label class="small"><span data-t="ana_target_mode"></span>
+          <select id="cmpTarget" class="ana-sel-full">
+            <option value="preferences" data-t="ana_target_pref"></option>
+            <option value="skills" data-t="ana_target_skill"></option>
+          </select>
+        </label>
+        <label class="small"><span data-t="ana_focus_label"></span>
+          <select id="cmpFocus" class="ana-sel-full">
+            <option value="all" data-t="ana_focus_all"></option>
+            <option value="jumps" data-t="ana_focus_jumps"></option>
+            <option value="doubles_triples" data-t="ana_focus_doubles_triples"></option>
+            <option value="bursts" data-t="ana_focus_bursts"></option>
+            <option value="streams" data-t="ana_focus_streams"></option>
+            <option value="tech" data-t="ana_focus_tech"></option>
+            <option value="high_ar" data-t="ana_focus_high_ar"></option>
+            <option value="challenge" data-t="ana_focus_challenge"></option>
+          </select>
+        </label>
+      </div>
+      <div class="ana-filter-row small">
+        <label>SR <input id="cmpSrMin" type="number" step="0.1" class="num num-xs" data-tp="ana_min_ph"> – <input id="cmpSrMax" type="number" step="0.1" class="num num-xs" data-tp="ana_max_ph"></label>
+        <label>BPM <input id="cmpBpmMin" type="number" step="5" class="num num-xs" data-tp="ana_min_ph"> – <input id="cmpBpmMax" type="number" step="5" class="num num-xs" data-tp="ana_max_ph"></label>
+        <label>AR <input id="cmpArMin" type="number" step="0.1" class="num num-xs" data-tp="ana_min_ph"> – <input id="cmpArMax" type="number" step="0.1" class="num num-xs" data-tp="ana_max_ph"></label>
+        <button class="btn primary small" id="btnRunCompare" data-t="ana_cmp_btn"></button>
+      </div>
+      <div id="cmpSummary" class="small muted"></div>
+      <div id="cmpFallbackWarn" class="notice small hidden" data-t="ana_fallback_warn"></div>
+      <div id="cmpResults" class="ana-results"></div>
+      <div id="cmpTrainBar" class="row wrap hidden">
+        <input id="cmpColName" type="text" class="ana-input" data-tp="ana_train_name_ph">
+        <button class="btn ghost small" id="btnSaveTrainCmp" data-t="ana_train_save"></button>
+        <span id="cmpColMsg" class="small"></span>
+      </div>
+    </div>
+
+    <!-- TAB 3: Structurally Similar Maps -->
+    <div id="anaPaneSimilar" class="ana-pane hidden">
+      <div id="simSeedBox" class="ana-seed small muted" data-t="ana_seed_none"></div>
+      <div class="ana-filter-row small">
+        <label><span data-t="ana_focus_label"></span>
+          <select id="simFocus" class="ana-sel">
+            <option value="all" data-t="ana_focus_all"></option>
+            <option value="jumps" data-t="ana_focus_jumps"></option>
+            <option value="doubles_triples" data-t="ana_focus_doubles_triples"></option>
+            <option value="bursts" data-t="ana_focus_bursts"></option>
+            <option value="streams" data-t="ana_focus_streams"></option>
+            <option value="tech" data-t="ana_focus_tech"></option>
+            <option value="high_ar" data-t="ana_focus_high_ar"></option>
+            <option value="challenge" data-t="ana_focus_challenge"></option>
+          </select>
+        </label>
+        <label>SR <input id="simSrMin" type="number" step="0.1" class="num num-xs" data-tp="ana_min_ph"> – <input id="simSrMax" type="number" step="0.1" class="num num-xs" data-tp="ana_max_ph"></label>
+        <label>BPM <input id="simBpmMin" type="number" step="5" class="num num-xs" data-tp="ana_min_ph"> – <input id="simBpmMax" type="number" step="5" class="num num-xs" data-tp="ana_max_ph"></label>
+        <button class="btn primary small" id="btnRunSimilar" data-t="ana_find_similar"></button>
+      </div>
+      <div id="simResults" class="ana-results"></div>
+      <div id="simTrainBar" class="row wrap hidden">
+        <input id="simColName" type="text" class="ana-input" data-tp="ana_train_name_ph">
+        <button class="btn ghost small" id="btnSaveTrainSim" data-t="ana_train_save"></button>
+        <span id="simColMsg" class="small"></span>
+      </div>
     </div>
   </div>
 </div>
