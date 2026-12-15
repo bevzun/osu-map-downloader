@@ -1953,3 +1953,164 @@ select {
     justify-content: flex-start;
   }
 }
+
+/* BAE v2 filters, pattern pills & analysis modal */
+.num-filter-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.num-sm {
+  width: 56px;
+  padding: 5px 6px;
+  font-size: 12px;
+}
+
+.num-xs {
+  width: 58px;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+
+.bae-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.bae-pill {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--elevated);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.btn-similar {
+  margin-left: auto;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--elevated);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.btn-similar:hover {
+  border-color: var(--accent);
+}
+
+.modal-wide {
+  max-width: 780px;
+}
+
+.ana-tabs {
+  margin-bottom: 12px;
+}
+
+.ana-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ana-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.ana-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ana-card h4 {
+  margin: 0 0 2px;
+  font-size: 13px;
+}
+
+.ana-kv {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ana-kv b {
+  color: var(--text);
+}
+
+.ana-saved-list, .ana-results {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.ana-row-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+}
+
+.ana-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.ana-filter-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ana-sel, .ana-sel-full, .ana-input {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.ana-sel-full {
+  width: 100%;
+  margin-top: 3px;
+}
+
+.ana-input {
+  min-width: 210px;
+}
+
+.row.wrap {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sim-badge {
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
+}
+

@@ -73,6 +73,12 @@
     lastAutoCol: null,
     checkUpdates: true,
     updateStatus: null,
+    anaTab: "profile",
+    wasBaeRunning: false,
+    anaLastCmp: null,
+    anaLastSim: null,
+    simSeedBid: 0,
+    simSeedSid: 0,
   };
 
   // ---------------------------------------------------------------- helpers
@@ -246,6 +252,9 @@
     } else if (state.updateStatus) {
       renderUpdateBanner(state.updateStatus);
     }
+    if (!$("#analysisModal").classList.contains("hidden")) {
+      refreshAnalysisProfile();
+    }
   }
 
   // ---------------------------------------------------------------- dual sliders
@@ -410,6 +419,13 @@
   }
 
   // ---------------------------------------------------------------- filters
+  function optNum(id) {
+    const raw = ($(id)?.value || "").trim();
+    if (!raw) return null;
+    const v = Number(raw);
+    return Number.isFinite(v) ? v : null;
+  }
+
   function getFilters() {
     const modes = $$("#modeChips .chip.on").map((b) => parseInt(b.dataset.mode, 10));
     const statuses = $$("#statusChips .chip.on").map((b) => b.dataset.st);
@@ -423,6 +439,8 @@
       style_min: parseInt($("#styleMin").value || "45", 10) || 45,
       sr: [srLo, srHi >= 10 ? null : srHi],
       len: [lenLo, lenHi >= 600 ? null : lenHi],
+      bpm: [optNum("#bpmMin"), optNum("#bpmMax")],
+      ar: [optNum("#arMin"), optNum("#arMax")],
       min_plays: Math.max(0, parseInt($("#minPlays").value || "0", 10) || 0),
       search: $("#search").value || "",
       video: $("#optVideo").checked,
@@ -449,6 +467,11 @@
     const lenLo = cfg.len && cfg.len[0] != null ? Number(cfg.len[0]) : 0;
     const lenHi = cfg.len && cfg.len[1] != null ? Number(cfg.len[1]) : 600;
     lenSlider.set(lenLo, lenHi);
+
+    $("#bpmMin").value = cfg.bpm && cfg.bpm[0] != null ? String(cfg.bpm[0]) : "";
+    $("#bpmMax").value = cfg.bpm && cfg.bpm[1] != null ? String(cfg.bpm[1]) : "";
+    $("#arMin").value = cfg.ar && cfg.ar[0] != null ? String(cfg.ar[0]) : "";
+    $("#arMax").value = cfg.ar && cfg.ar[1] != null ? String(cfg.ar[1]) : "";
 
     $("#minPlays").value = String(cfg.min_plays ?? 0);
     $("#search").value = cfg.search ?? "";
@@ -897,6 +920,39 @@
       const diffStyleBar = createStyleBar(d.style || d.st, true);
       if (diffStyleBar) mid.appendChild(diffStyleBar);
 
+      if (d.bae && d.bae.patterns) {
+        const pat = d.bae.patterns;
+        const pBox = document.createElement("div");
+        pBox.className = "bae-pills";
+        const tags = [];
+        if (pat.jumps) tags.push(t("ana_pat_jumps", { n: pat.jumps }));
+        if (pat.doubles) tags.push(t("ana_pat_doubles", { n: pat.doubles }));
+        if (pat.triples) tags.push(t("ana_pat_triples", { n: pat.triples }));
+        if (pat.bursts) tags.push(t("ana_pat_bursts", { n: pat.bursts }));
+        if (pat.streams) tags.push(t("ana_pat_streams", { n: pat.streams }));
+        if (pat.longest_stream >= 4) tags.push(t("ana_pat_maxst", { n: pat.longest_stream }));
+        if (pat.jump_spacing_norm_p50 > 0) tags.push(t("ana_pat_spacing", { n: pat.jump_spacing_norm_p50 }));
+        tags.forEach((lbl) => {
+          const sp = document.createElement("span");
+          sp.className = "bae-pill";
+          sp.textContent = lbl;
+          pBox.appendChild(sp);
+        });
+        if (tags.length) mid.appendChild(pBox);
+      }
+
+      if (d.m === 0 && d.id) {
+        const simBtn = document.createElement("button");
+        simBtn.type = "button";
+        simBtn.className = "btn-similar";
+        simBtn.textContent = t("ana_similar_btn");
+        simBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openSimilarForDiff(d.id, item.id, (item.title || "") + " [" + (d.v || "") + "]");
+        });
+        titleRow.appendChild(simBtn);
+      }
+
       const ppGroup = document.createElement("div");
       ppGroup.className = "pp-group";
       if (d.pp) {
@@ -1251,6 +1307,7 @@
 
     updateRefineButton();
     renderStyleStatus();
+    renderBaeStatus(st.bae || null);
     renderDownloadPanel(st.download || {}, st.auto_collection || null);
     renderUpdateBanner(st.update || null);
     renderSourceUI();
@@ -1538,6 +1595,235 @@
     $("#collectionModal").classList.add("hidden");
   }
 
+  // ---------------------------------------------------------------- BAE v2 Analysis Modal
+  function setAnalysisTab(tab) {
+    state.anaTab = tab;
+    $$("#anaTabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    $("#anaPaneProfile").classList.toggle("hidden", tab !== "profile");
+    $("#anaPaneCompare").classList.toggle("hidden", tab !== "compare");
+    $("#anaPaneSimilar").classList.toggle("hidden", tab !== "similar");
+  }
+
+  function renderBaeStatus(bae) {
+    const running = Boolean(bae && bae.running);
+    const btn = $("#btnRunBae");
+    if (btn) btn.textContent = running ? t("stop") : t("ana_run_btn");
+    const box = $("#anaProgBox");
+    if (box) box.classList.toggle("hidden", !running);
+    if (running && bae) {
+      const done = Number(bae.done || 0);
+      const total = Math.max(1, Number(bae.total || 1));
+      $("#anaBar").style.width = Math.min(100, (done / total) * 100).toFixed(1) + "%";
+      $("#anaProgText").textContent = t("ana_running", { done, total });
+    }
+    if (state.wasBaeRunning && !running && !$("#analysisModal").classList.contains("hidden")) {
+      refreshAnalysisProfile();
+    }
+    state.wasBaeRunning = running;
+  }
+
+  function makeAnaCard(title, rows) {
+    const card = document.createElement("div");
+    card.className = "ana-card";
+    const h = document.createElement("h4");
+    h.textContent = title;
+    card.appendChild(h);
+    rows.forEach(([k, v]) => {
+      const line = document.createElement("div");
+      line.className = "ana-kv";
+      const sp = document.createElement("span");
+      sp.textContent = k;
+      const b = document.createElement("b");
+      b.textContent = v;
+      line.append(sp, b);
+      card.appendChild(line);
+    });
+    return card;
+  }
+
+  async function refreshAnalysisProfile() {
+    const mods = $("#anaModSel")?.value || "NM";
+    const [res, profs] = await Promise.all([api().player_analysis(mods), api().list_player_profiles()]);
+    const cov = res.coverage || {};
+    const dbStats = res.db_stats || {};
+    const confWord = t("ana_conf_" + (cov.confidence || "low"));
+    $("#anaCovText").textContent = t("ana_cov_line", {
+      a: cov.analyzed_osu_diffs || 0,
+      b: cov.total_osu_diffs || 0,
+      pct: cov.coverage_pct || 0,
+      conf: confWord,
+      rows: dbStats.current_version_rows || 0,
+    });
+    const hasWarn = Boolean(res.limitations && res.limitations.skills_inferred_from_playcount);
+    $("#anaHistWarn").classList.toggle("hidden", !hasWarn);
+
+    const grid = $("#anaPrefSkillGrid");
+    grid.innerHTML = "";
+    if (!res.preferences || !res.skills) {
+      const empty = document.createElement("div");
+      empty.className = "small muted";
+      empty.textContent = t("ana_need_analyze");
+      grid.appendChild(empty);
+    } else {
+      const p = res.preferences;
+      const sk = res.skills;
+      const pa = p.pattern_affinity || {};
+      grid.appendChild(makeAnaCard(t("ana_pref_title"), [
+        [t("ana_pref_sr"), p.preferred_sr + "★ (" + p.sr_p25 + "–" + p.sr_p75 + "★)"],
+        [t("ana_pref_bpm"), p.preferred_bpm + " BPM"],
+        [t("ana_pref_ar"), "AR " + p.preferred_ar + " · CS " + p.preferred_cs],
+        ["Jumps / Streams / Tech", (pa.jumps_pct || 0) + "% / " + (pa.streams_pct || 0) + "% / " + (pa.tech_pct || 0) + "%"],
+      ]));
+      grid.appendChild(makeAnaCard(t("ana_skill_title"), [
+        [t("ana_skill_sr"), sk.sr_ceiling_p90 + "★ / " + sk.sr_max + "★"],
+        [t("ana_skill_bpm"), (sk.stream_bpm_capability || sk.bpm_capability || 0) + " BPM · AR " + sk.ar_capability],
+        [t("ana_skill_stream"), String(sk.longest_stream_seen || 0)],
+        ["Spacing p90", (sk.jump_spacing_capability || 0) + "×"],
+      ]));
+    }
+
+    renderSavedProfiles(profs || []);
+  }
+
+  function renderSavedProfiles(profs) {
+    const list = $("#anaSavedList");
+    list.innerHTML = "";
+    const selA = $("#cmpProfA");
+    const selB = $("#cmpProfB");
+    const prevA = selA.value || "current";
+    const prevB = selB.value || "";
+
+    selA.innerHTML = "";
+    selB.innerHTML = "";
+    const curOptA = document.createElement("option");
+    curOptA.value = "current";
+    curOptA.textContent = t("ana_cmp_current");
+    selA.appendChild(curOptA);
+    const curOptB = document.createElement("option");
+    curOptB.value = "current";
+    curOptB.textContent = t("ana_cmp_current");
+    selB.appendChild(curOptB);
+
+    if (!profs.length) {
+      const emp = document.createElement("div");
+      emp.className = "small muted";
+      emp.textContent = t("ana_saved_empty");
+      list.appendChild(emp);
+      return;
+    }
+
+    profs.forEach((pr) => {
+      const optA = document.createElement("option");
+      optA.value = pr.profile_id;
+      optA.textContent = pr.name + " (" + pr.diff_count + ")";
+      selA.appendChild(optA);
+
+      const optB = document.createElement("option");
+      optB.value = pr.profile_id;
+      optB.textContent = pr.name + " (" + pr.diff_count + ")";
+      selB.appendChild(optB);
+
+      const row = document.createElement("div");
+      row.className = "ana-row-item";
+      const left = document.createElement("span");
+      left.textContent = pr.name + " · " + pr.diff_count + " diffs";
+      const btns = document.createElement("div");
+      btns.className = "row tight";
+      const useB = document.createElement("button");
+      useB.type = "button";
+      useB.className = "btn ghost small";
+      useB.textContent = t("ana_use_b");
+      useB.addEventListener("click", () => {
+        selB.value = pr.profile_id;
+        setAnalysisTab("compare");
+      });
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "link small";
+      del.textContent = t("ana_del");
+      del.addEventListener("click", async () => {
+        await api().delete_player_profile(pr.profile_id);
+        await refreshAnalysisProfile();
+      });
+      btns.append(useB, del);
+      row.append(left, btns);
+      list.appendChild(row);
+    });
+
+    selA.value = prevA;
+    if (prevB) selB.value = prevB;
+    else if (profs[0]) selB.value = profs[0].profile_id;
+  }
+
+  function renderRecommendationList(container, items, emptyText) {
+    container.innerHTML = "";
+    if (!items || !items.length) {
+      const emp = document.createElement("div");
+      emp.className = "small muted";
+      emp.textContent = emptyText;
+      container.appendChild(emp);
+      return;
+    }
+    items.forEach((it) => {
+      const row = document.createElement("div");
+      row.className = "ana-row-item";
+      const left = document.createElement("div");
+      const title = document.createElement("div");
+      const b = document.createElement("b");
+      b.textContent = (it.artist ? it.artist + " — " : "") + (it.title || ("Diff #" + it.difficulty_id));
+      title.appendChild(b);
+      if (it.version) {
+        const vSpan = document.createElement("span");
+        vSpan.className = "muted";
+        vSpan.textContent = " [" + it.version + "]";
+        title.appendChild(vSpan);
+      }
+      const meta = document.createElement("div");
+      meta.className = "small muted";
+      const p = it.patterns || {};
+      meta.textContent = it.stars + "★ · " + it.bpm + " BPM · AR " + it.ar + " · " + t("ana_pat_jumps", { n: p.jumps || 0 }) + " · " + t("ana_pat_streams", { n: p.streams || 0 });
+      left.append(title, meta);
+
+      const sim = document.createElement("span");
+      sim.className = "sim-badge";
+      sim.textContent = t("ana_sim_pct", { p: Math.round(Number(it.similarity || 0) * 100) });
+      row.append(left, sim);
+      container.appendChild(row);
+    });
+  }
+
+  async function openAnalysisModal(tab = "profile") {
+    setAnalysisTab(tab);
+    $("#analysisModal").classList.remove("hidden");
+    await refreshAnalysisProfile();
+  }
+
+  function closeAnalysisModal() {
+    $("#analysisModal").classList.add("hidden");
+  }
+
+  async function openSimilarForDiff(bid, sid, label) {
+    state.simSeedBid = Number(bid || 0);
+    state.simSeedSid = Number(sid || 0);
+    $("#simSeedBox").textContent = label || ("Diff #" + bid);
+    await openAnalysisModal("similar");
+    await runSimilarSearch();
+  }
+
+  async function runSimilarSearch() {
+    if (!state.simSeedBid) return;
+    const mods = $("#anaModSel")?.value || "NM";
+    const filters = {
+      focus: $("#simFocus").value || "all",
+      sr: [optNum("#simSrMin"), optNum("#simSrMax")],
+      bpm: [optNum("#simBpmMin"), optNum("#simBpmMax")],
+    };
+    const res = await api().find_similar_maps(state.simSeedBid, state.simSeedSid, mods, filters, null, 25);
+    state.anaLastSim = (res && res.ok) ? res.items : [];
+    renderRecommendationList($("#simResults"), state.anaLastSim, t("ana_no_recs"));
+    $("#simTrainBar").classList.toggle("hidden", !state.anaLastSim.length);
+  }
+
   // ---------------------------------------------------------------- wire events & boot
   function wireEvents() {
     // Language switcher
@@ -1626,6 +1912,10 @@
 
     // Inputs & toggles
     $("#minPlays").addEventListener("input", () => scheduleFilterChange(150));
+    $("#bpmMin").addEventListener("input", () => scheduleFilterChange(150));
+    $("#bpmMax").addEventListener("input", () => scheduleFilterChange(150));
+    $("#arMin").addEventListener("input", () => scheduleFilterChange(150));
+    $("#arMax").addEventListener("input", () => scheduleFilterChange(150));
     $("#search").addEventListener("input", () => scheduleFilterChange(150));
     $("#optVideo").addEventListener("change", () => scheduleFilterChange(40));
     $("#optSkipHave").addEventListener("change", () => scheduleFilterChange(40));
@@ -1720,6 +2010,91 @@
       }
       if (e.key === "Escape" && !$("#collectionModal").classList.contains("hidden")) {
         closeCollectionModal();
+      }
+      if (e.key === "Escape" && !$("#analysisModal").classList.contains("hidden")) {
+        closeAnalysisModal();
+      }
+    });
+
+    // Analysis modal (BAE v2)
+    $("#btnAnalysis").addEventListener("click", () => openAnalysisModal("profile"));
+    $("#btnCloseAna").addEventListener("click", closeAnalysisModal);
+    $("#analysisModal").addEventListener("click", (e) => {
+      if (e.target === $("#analysisModal")) closeAnalysisModal();
+    });
+    $$("#anaTabs button").forEach((btn) => {
+      btn.addEventListener("click", () => setAnalysisTab(btn.dataset.tab));
+    });
+    $("#anaModSel").addEventListener("change", () => refreshAnalysisProfile());
+    $("#btnRunBae").addEventListener("click", async () => {
+      if (state.lastStatus?.bae?.running) {
+        await api().stop_bae();
+      } else {
+        await api().analyze_bae(getFilters(), $("#anaModSel").value || "NM", 150);
+      }
+      await pollStatus();
+    });
+    $("#btnSaveProf").addEventListener("click", async () => {
+      const res = await api().save_player_profile(null);
+      if (res && res.ok) {
+        $("#anaProfMsg").className = "small ok";
+        $("#anaProfMsg").textContent = t("ana_profile_saved", { name: res.profile.name });
+        await refreshAnalysisProfile();
+      }
+    });
+    $("#btnRunCompare").addEventListener("click", async () => {
+      const mods = $("#anaModSel").value || "NM";
+      const profA = $("#cmpProfA").value || "current";
+      const profB = $("#cmpProfB").value || "";
+      const filters = {
+        target: $("#cmpTarget").value || "preferences",
+        focus: $("#cmpFocus").value || "all",
+        sr: [optNum("#cmpSrMin"), optNum("#cmpSrMax")],
+        bpm: [optNum("#cmpBpmMin"), optNum("#cmpBpmMax")],
+        ar: [optNum("#cmpArMin"), optNum("#cmpArMax")],
+      };
+      const res = await api().compare_player_profiles(profA, profB, mods, filters, null, 40);
+      if (!res || !res.ok) {
+        $("#cmpSummary").textContent = t("ana_no_recs");
+        $("#cmpResults").innerHTML = "";
+        $("#cmpTrainBar").classList.add("hidden");
+        return;
+      }
+      const ov = res.overlap || {};
+      $("#cmpSummary").textContent = t("ana_overlap", {
+        shared: ov.shared || 0,
+        oa: ov.only_a || 0,
+        ob: ov.only_b || 0,
+        j: ov.jaccard || 0,
+      });
+      $("#cmpFallbackWarn").classList.toggle("hidden", !res.fallback_ranking);
+      state.anaLastCmp = res.recommendations || [];
+      renderRecommendationList($("#cmpResults"), state.anaLastCmp, t("ana_no_recs"));
+      $("#cmpTrainBar").classList.toggle("hidden", !state.anaLastCmp.length);
+    });
+    $("#btnRunSimilar").addEventListener("click", runSimilarSearch);
+    $("#btnSaveTrainCmp").addEventListener("click", async () => {
+      const name = ($("#cmpColName").value || "").trim() || "BAE Training";
+      const res = await api().create_training_collection(name, state.anaLastCmp || [], false);
+      const msgEl = $("#cmpColMsg");
+      if (res && res.ok) {
+        msgEl.className = "small ok";
+        msgEl.textContent = t("ana_train_saved", { name, added: res.added, total: res.total });
+      } else {
+        msgEl.className = "small bad";
+        msgEl.textContent = t("col_err_" + (res?.error || "no_maps"));
+      }
+    });
+    $("#btnSaveTrainSim").addEventListener("click", async () => {
+      const name = ($("#simColName").value || "").trim() || "BAE Similar";
+      const res = await api().create_training_collection(name, state.anaLastSim || [], false);
+      const msgEl = $("#simColMsg");
+      if (res && res.ok) {
+        msgEl.className = "small ok";
+        msgEl.textContent = t("ana_train_saved", { name, added: res.added, total: res.total });
+      } else {
+        msgEl.className = "small bad";
+        msgEl.textContent = t("col_err_" + (res?.error || "no_maps"));
       }
     });
 
