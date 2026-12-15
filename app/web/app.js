@@ -43,6 +43,7 @@
     version: "",
     author: "",
     repoUrl: "",
+    changelogUrl: "",
     copyright: "",
     hasKey: false,
     clientId: "",
@@ -207,6 +208,8 @@
     if (cp) cp.textContent = state.copyright || "";
     const repoBtn = $("#btnOpenRepo");
     if (repoBtn) repoBtn.classList.toggle("hidden", !state.repoUrl);
+    const chBtn = $("#btnOpenChangelog");
+    if (chBtn) chBtn.classList.toggle("hidden", !state.changelogUrl);
   }
 
   function applyI18n() {
@@ -235,6 +238,8 @@
     }
     if (state.lastStatus) {
       renderStatus(state.lastStatus);
+    } else if (state.updateStatus) {
+      renderUpdateBanner(state.updateStatus);
     }
   }
 
@@ -1268,7 +1273,28 @@
     if (!show) return;
 
     $("#updTitle").textContent = t("upd_title", { v: upd.version || "?" });
-    $("#updSummary").textContent = upd.summary || t("upd_summary_fallback");
+
+    const changesObj = upd.changes || {};
+    const bullets = Array.isArray(changesObj[state.lang]) && changesObj[state.lang].length
+      ? changesObj[state.lang]
+      : (Array.isArray(changesObj.uk) && changesObj.uk.length ? changesObj.uk : (changesObj.en || []));
+    const listEl = $("#updList");
+    const sumEl = $("#updSummary");
+    if (bullets && bullets.length) {
+      listEl.innerHTML = "";
+      bullets.slice(0, 4).forEach((item) => {
+        const li = document.createElement("li");
+        li.textContent = String(item);
+        listEl.appendChild(li);
+      });
+      listEl.classList.remove("hidden");
+      sumEl.classList.add("hidden");
+    } else {
+      listEl.innerHTML = "";
+      listEl.classList.add("hidden");
+      sumEl.textContent = upd.summary || t("upd_summary_fallback");
+      sumEl.classList.remove("hidden");
+    }
 
     const progBox = $("#updProgBox");
     progBox.classList.toggle("hidden", !busy);
@@ -1806,6 +1832,10 @@
       if (state.repoUrl) api().open_url(state.repoUrl);
     });
 
+    $("#btnOpenChangelog").addEventListener("click", () => {
+      if (state.changelogUrl) api().open_url(state.changelogUrl);
+    });
+
     // Updates UI & Settings controls
     $("#optCheckUpdates").addEventListener("change", async () => {
       state.checkUpdates = $("#optCheckUpdates").checked;
@@ -1881,6 +1911,7 @@
     state.version = info.version || "";
     state.author = info.author || "";
     state.repoUrl = info.repo_url || "";
+    state.changelogUrl = info.changelog_url || "";
     state.copyright = info.copyright || "";
     state.hasKey = Boolean(info.has_key);
     state.clientId = info.client_id || "";

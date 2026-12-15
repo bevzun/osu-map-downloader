@@ -46,7 +46,7 @@
 
 ## Як завантажити й запустити (Windows)
 
-1. Перейди у розділ **[Releases](https://github.com/bevzun/osu-map-downloader/releases)** та завантаж останній `OsuMapDownloader-v*-win64.zip`.
+1. Перейди у розділ **[Releases](https://github.com/bevzun/osu-map-downloader/releases)** та завантаж останній `OsuMapDownloader-v*-win64.zip` *(повна історія змін — у [`CHANGELOG.md`](CHANGELOG.md))*.
 2. Розпакуй архів у будь-яку папку та запусти `OsuMapDownloader.exe`.
 3. Вибери свою папку `osu!\Songs` (зазвичай визначається автоматично), налаштуй фільтри та натисни **Завантажити**.
 4. Для завантаження з профілю будь-якого іншого гравця відкрий **Налаштування → osu! API ключ** і встав безкоштовні `Client ID` + `Client Secret` зі свого профілю osu!.

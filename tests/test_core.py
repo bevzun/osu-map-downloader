@@ -1380,6 +1380,39 @@ class TestUpdater(unittest.TestCase):
                 api._updater._dismissed_session = False
                 api._updater._info["version"] = "0.5.0"
                 self.assertTrue(api.status()["update"]["banner_visible"])
+                self.assertTrue(api.init()["changelog_url"].endswith("CHANGELOG.md"))
+
+    def test_extract_changes_short_blocks_and_fallback(self):
+        from core import updater
+
+        body_with_blocks = (
+            "<!-- short-uk -->\n"
+            "- Додано функцію **Колекції osu!**\n"
+            "- Виправлено візуальні баги\n"
+            "<!-- /short-uk -->\n"
+            "<!-- short-en -->\n"
+            "- Added `osu! Collections` feature\n"
+            "- Fixed UI visual bugs\n"
+            "<!-- /short-en -->\n"
+            "## Деталі\n- Довгий текст\n"
+        )
+        ch = updater.extract_changes(body_with_blocks)
+        self.assertEqual(ch["uk"], ["Додано функцію Колекції osu!", "Виправлено візуальні баги"])
+        self.assertEqual(ch["en"], ["Added osu! Collections feature", "Fixed UI visual bugs"])
+
+        fallback_body = (
+            "## Що нового\n"
+            "- **Колекції osu!:** додано запис у collection.db\n"
+            "  - підпункт пропускається\n"
+            "- Виправлено обрізання плашок\n"
+            "- SHA-256: `abc`\n"
+            "### English Summary\n"
+            "- Added osu! collections support\n"
+            "- Fixed visual clipping bugs\n"
+        )
+        ch2 = updater.extract_changes(fallback_body)
+        self.assertEqual(ch2["uk"], ["Колекції osu!: додано запис у collection.db", "Виправлено обрізання плашок"])
+        self.assertEqual(ch2["en"], ["Added osu! collections support", "Fixed visual clipping bugs"])
 
 
 if __name__ == "__main__":

@@ -282,7 +282,10 @@
       <h3 data-t="about_section"></h3>
       <div class="about-row small">
         <span id="aboutMeta"></span>
-        <button class="btn ghost small" id="btnOpenRepo" data-t="about_repo"></button>
+        <div class="about-btns">
+          <button class="btn ghost small" id="btnOpenChangelog" data-t="about_changelog"></button>
+          <button class="btn ghost small" id="btnOpenRepo" data-t="about_repo"></button>
+        </div>
       </div>
       <label class="switch"><input type="checkbox" id="optCheckUpdates" checked><span></span><div><div data-t="upd_auto_check"></div></div></label>
       <div class="row">
@@ -380,7 +383,8 @@
     <div class="upd-title" id="updTitle"></div>
     <button class="x small-x" id="btnUpdLater">✕</button>
   </div>
-  <p class="small muted upd-summary" id="updSummary"></p>
+  <ul class="upd-list hidden" id="updList"></ul>
+  <p class="small muted upd-summary hidden" id="updSummary"></p>
   <div id="updProgBox" class="upd-prog hidden">
     <div class="bar thin"><div id="updBar"></div></div>
     <div class="small muted" id="updProgText"></div>

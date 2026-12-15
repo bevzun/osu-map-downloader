@@ -19,6 +19,8 @@ ALLOWED_DOWNLOAD_PREFIX = "https://github.com/bevzun/osu-map-downloader/releases
 
 _VER_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)")
 _SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
+_SHORT_UK_RE = re.compile(r"<!--\s*short-uk\s*-->(.*?)<!--\s*/short-uk\s*-->", re.S | re.I)
+_SHORT_EN_RE = re.compile(r"<!--\s*short-en\s*-->(.*?)<!--\s*/short-en\s*-->", re.S | re.I)
 
 
 def parse_version(tag: str) -> tuple[int, ...]:
@@ -60,12 +62,79 @@ def can_self_update() -> bool:
     return current_exe_path() is not None
 
 
+def _clean_short_item(line: str, limit: int = 78) -> str:
+    s = re.sub(r"^[-*•]\s*", "", line.strip())
+    s = s.replace("**", "").replace("`", "").rstrip(":").strip()
+    if len(s) > limit:
+        s = s[: limit - 1].rstrip() + "…"
+    return s
+
+
+def _bullets_from_block(block: str, max_items: int) -> list[str]:
+    items: list[str] = []
+    for raw in block.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("---"):
+            continue
+        # Only take top-level bullets when indent check matters, or non-empty lines inside explicit comment blocks
+        low = stripped.lower()
+        if "sha-256" in low or "virustotal" in low:
+            continue
+        item = _clean_short_item(stripped)
+        if len(item) >= 4:
+            items.append(item)
+        if len(items) >= max_items:
+            break
+    return items
+
+
+def extract_changes(body: str, max_items: int = 4) -> dict[str, list[str]]:
+    """Extract concise per-language changelog bullets from a GitHub Release body."""
+    raw_body = str(body or "")
+    uk_items: list[str] = []
+    en_items: list[str] = []
+
+    m_uk = _SHORT_UK_RE.search(raw_body)
+    m_en = _SHORT_EN_RE.search(raw_body)
+    if m_uk:
+        uk_items = _bullets_from_block(m_uk.group(1), max_items)
+    if m_en:
+        en_items = _bullets_from_block(m_en.group(1), max_items)
+
+    if not uk_items or not en_items:
+        parts = re.split(r"(?im)^#{1,4}\s*english summary.*$", raw_body, maxsplit=1)
+        uk_part = parts[0]
+        en_part = parts[1] if len(parts) > 1 else ""
+
+        def top_bullets(section: str) -> list[str]:
+            out: list[str] = []
+            for ln in section.splitlines():
+                if not re.match(r"^[-*]\s+", ln):
+                    continue
+                low = ln.lower()
+                if "sha-256" in low or "virustotal" in low or ".zip" in low or ".exe`" in low:
+                    continue
+                c = _clean_short_item(ln)
+                if len(c) >= 6:
+                    out.append(c)
+                if len(out) >= max_items:
+                    break
+            return out
+
+        if not uk_items:
+            uk_items = top_bullets(uk_part)
+        if not en_items:
+            en_items = top_bullets(en_part)
+
+    return {"uk": uk_items, "en": en_items}
+
+
 def extract_summary(body: str) -> str:
     """Pick 1-2 short bullet lines from GitHub Release markdown for the floating toast."""
     lines: list[str] = []
     for raw in str(body or "").splitlines():
         s = raw.strip()
-        if not s or s.startswith("#") or s.startswith("---") or s.startswith(">"):
+        if not s or s.startswith("#") or s.startswith("---") or s.startswith(">") or s.startswith("<!--"):
             continue
         lower = s.lower()
         if "sha-256" in lower or "virustotal" in lower or "english summary" in lower:
@@ -140,6 +209,7 @@ def check_latest_release(current_version: str = APP_VERSION, timeout: float = 10
         "tag": tag,
         "url": html_url,
         "summary": extract_summary(body),
+        "changes": extract_changes(body),
         "asset_name": asset_name,
         "asset_url": asset_url,
         "asset_size": asset_size,
@@ -256,6 +326,7 @@ class Updater:
                 "tag": str(info.get("tag") or "") if info else "",
                 "url": str(info.get("url") or "") if info else "",
                 "summary": str(info.get("summary") or "") if info else "",
+                "changes": info.get("changes") if (info and isinstance(info.get("changes"), dict)) else {"uk": [], "en": []},
                 "asset_name": str(info.get("asset_name") or "") if info else "",
                 "asset_size": int(info.get("asset_size") or 0) if info else 0,
                 "can_install": bool(info and info.get("can_install")),
