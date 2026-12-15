@@ -239,5 +239,129 @@ class TestBaeFeaturesAndStore(unittest.TestCase):
             register_classifier(None)
 
 
+class TestSimilarityAndProfiles(unittest.TestCase):
+    def setUp(self):
+        self._tmp = Path(tempfile.mkdtemp(prefix="osu_bae_sim_"))
+        self._old_appdata = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = str(self._tmp)
+
+    def tearDown(self):
+        if self._old_appdata is None:
+            os.environ.pop("APPDATA", None)
+        else:
+            os.environ["APPDATA"] = self._old_appdata
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def test_weighted_normalized_similarity(self):
+        from core.beatmap_features import extract_beatmap_features
+        from core.similarity import find_similar_maps, similarity_score
+
+        j1 = extract_beatmap_features(make_synthetic_osu(pattern="jump", beat_length=333.333, bid=1, sid=10))
+        j2 = extract_beatmap_features(make_synthetic_osu(pattern="jump", beat_length=326.087, bid=2, sid=20))
+        s1 = extract_beatmap_features(make_synthetic_osu(pattern="stream", beat_length=333.333, count=48, bid=3, sid=30))
+
+        self.assertEqual(similarity_score(j1, j1)["score"], 1.0)
+        sim_jj = similarity_score(j1, j2)
+        sim_js = similarity_score(j1, s1)
+        self.assertGreater(sim_jj["score"], sim_js["score"])
+        self.assertGreaterEqual(sim_js["score"], 0.0)
+        self.assertLessEqual(sim_jj["score"], 1.0)
+        self.assertTrue(len(sim_js["reasons"]) > 0)
+
+        ranked = find_similar_maps(j1, [s1, j2], limit=5)
+        self.assertEqual([r["difficulty_id"] for r in ranked], [2, 3])
+
+    def test_preferences_vs_skills_and_incomplete_history(self):
+        from core.beatmap_features import extract_beatmap_features
+        from core.similarity import build_player_analysis
+
+        # 6 comfy lower-BPM/AR jump maps played heavily + 2 hard high-BPM/AR stream maps played rarely + 2 unanalyzed maps
+        feats = {}
+        played = []
+        for idx in range(6):
+            bid = 100 + idx
+            osu = make_synthetic_osu(pattern="jump", beat_length=375.0, cs=4.0, ar=8.5, count=32, bid=bid, sid=1000 + idx)
+            feats[bid] = extract_beatmap_features(osu, difficulty_id=bid, set_id=1000 + idx)
+            played.append({"id": bid, "set_id": 1000 + idx, "v": "Hard", "m": 0, "p": 80})
+
+        for idx in range(2):
+            bid = 200 + idx
+            osu = make_synthetic_osu(pattern="stream", beat_length=280.0, cs=4.2, ar=9.6, count=64, bid=bid, sid=2000 + idx)
+            feats[bid] = extract_beatmap_features(osu, difficulty_id=bid, set_id=2000 + idx)
+            played.append({"id": bid, "set_id": 2000 + idx, "v": "Expert", "m": 0, "p": 2})
+
+        # Unanalyzed osu! maps reduce coverage to 80%
+        played.append({"id": 301, "set_id": 3001, "v": "Missing", "m": 0, "p": 5})
+        played.append({"id": 302, "set_id": 3002, "v": "Missing2", "m": 0, "p": 3})
+
+        pa = build_player_analysis(played, feats, history_mode="playcount_only", mods="NM")
+        self.assertIn("incomplete_playcount_only_history", pa["limitations"]["warnings"])
+        self.assertTrue(pa["limitations"]["skills_inferred_from_playcount"])
+        self.assertEqual(pa["coverage"]["analyzed_osu_diffs"], 8)
+        self.assertEqual(pa["coverage"]["total_osu_diffs"], 10)
+        self.assertAlmostEqual(pa["coverage"]["coverage_pct"], 80.0)
+
+        # Preferences reflect heavily played jump comfort zone; skills reflect higher-SR / AR / stream capability
+        self.assertGreater(pa["skills"]["sr_ceiling_p90"], pa["preferences"]["preferred_sr"])
+        self.assertGreater(pa["skills"]["ar_capability"], pa["preferences"]["preferred_ar"])
+        self.assertGreater(pa["skills"]["longest_stream_seen"], 10)
+
+    def test_profile_persistence_comparison_and_training_specs(self):
+        from core.analysis_store import AnalysisStore, get_or_extract
+        from core.similarity import build_training_specs, compare_profiles
+
+        store = AnalysisStore(self._tmp / "profiles.sqlite")
+        try:
+            # Populate store for diffs 1..5
+            j1 = make_synthetic_osu(pattern="jump", beat_length=333.333, ar=9.2, bid=1, sid=11)
+            j2 = make_synthetic_osu(pattern="jump", beat_length=325.0, ar=9.5, bid=2, sid=22)
+            s1 = make_synthetic_osu(pattern="stream", beat_length=300.0, ar=9.6, count=48, bid=3, sid=33)
+            t1 = make_synthetic_osu(pattern="tech", beat_length=360.0, ar=8.8, count=36, bid=4, sid=44)
+            get_or_extract(store, j1, difficulty_id=1, set_id=11, mods="NM")
+            get_or_extract(store, j2, difficulty_id=2, set_id=22, mods="NM")
+            get_or_extract(store, s1, difficulty_id=3, set_id=33, mods="NM")
+            get_or_extract(store, t1, difficulty_id=4, set_id=44, mods="NM")
+
+            prof_a = store.save_profile(
+                name="Player A",
+                user_id=10,
+                played_diffs=[{"id": 1, "set_id": 11, "v": "Jump1", "title": "Song 1", "artist": "Art", "m": 0, "sr": 5.0, "p": 30}],
+                summary={},
+                profile_id="prof_a",
+            )
+            prof_b = store.save_profile(
+                name="Player B",
+                user_id=20,
+                played_diffs=[
+                    {"id": 1, "set_id": 11, "v": "Jump1", "title": "Song 1", "artist": "Art", "m": 0, "sr": 5.0, "p": 10},
+                    {"id": 2, "set_id": 22, "v": "Jump2", "title": "Song 2", "artist": "Art", "m": 0, "sr": 5.1, "p": 50},
+                    {"id": 3, "set_id": 33, "v": "Stream1", "title": "Song 3", "artist": "Art", "m": 0, "sr": 5.4, "p": 25},
+                    {"id": 4, "set_id": 44, "v": "Tech1", "title": "Song 4", "artist": "Art", "m": 0, "sr": 4.9, "p": 15},
+                ],
+                summary={},
+                profile_id="prof_b",
+            )
+            self.assertEqual(len(store.list_profiles()), 2)
+
+            cmp_all = compare_profiles(prof_a, prof_b, store, mods="NM", limit=10)
+            self.assertEqual(cmp_all["overlap"], {"count_a": 1, "count_b": 4, "shared": 1, "only_a": 0, "only_b": 3, "jaccard": 0.25})
+            # Map absent from A (diff 2, 3, 4) — jump map 2 should rank above stream/tech against jump player A
+            rec_ids = [r["difficulty_id"] for r in cmp_all["recommendations"]]
+            self.assertNotIn(1, rec_ids)
+            self.assertEqual(rec_ids[0], 2)
+
+            # Focus filter: streams + AR >= 9.5 -> only diff 3
+            cmp_streams = compare_profiles(prof_a, prof_b, store, mods="NM", filters={"focus": "streams", "ar": [9.5, None]})
+            self.assertEqual([r["difficulty_id"] for r in cmp_streams["recommendations"]], [3])
+
+            specs = build_training_specs(cmp_streams["recommendations"])
+            self.assertEqual(specs, {33: {"ids": {3}, "versions": {"stream1"}}})
+
+            self.assertTrue(store.delete_profile("prof_a"))
+            self.assertIsNone(store.get_profile("prof_a"))
+        finally:
+            store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

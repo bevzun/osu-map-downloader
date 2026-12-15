@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import statistics
 import threading
 from typing import Callable
@@ -76,6 +77,9 @@ GROUP_NAMES: tuple[str, ...] = ("difficulty", "attributes", "patterns", "rhythm"
 FEATURE_META: dict[str, tuple[str, float, float]] = {
     name: (group, center, scale) for name, group, center, scale in FEATURE_SPEC
 }
+
+_BEATMAP_ID_RE = re.compile(rb"^BeatmapID:\s*(\d+)\s*$", re.M)
+_BEATMAPSET_ID_RE = re.compile(rb"^BeatmapSetID:\s*(\d+)\s*$", re.M)
 
 _classifier_lock = threading.Lock()
 _optional_classifier: Callable[[bytes, dict, str], dict | None] | None = None
@@ -474,6 +478,15 @@ def extract_beatmap_features(
         return None
     mods_str, norm_mods, mod_bits = canonical_mods_str(mods)
     rev = content_revision(raw_bytes)
+    head = raw_bytes[:4096]
+    if not difficulty_id:
+        m_id = _BEATMAP_ID_RE.search(head)
+        if m_id:
+            difficulty_id = int(m_id.group(1))
+    if not set_id:
+        m_sid = _BEATMAPSET_ID_RE.search(head)
+        if m_sid:
+            set_id = int(m_sid.group(1))
 
     try:
         if bm is None:
