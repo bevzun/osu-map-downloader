@@ -14,6 +14,7 @@ from .beatmap_features import (
     canonical_mods_str,
     content_revision,
     extract_beatmap_features,
+    pack_bae_filter,
 )
 from .paths import data_dir
 
@@ -34,6 +35,7 @@ CREATE TABLE IF NOT EXISTS beatmap_features (
     patterns_json TEXT NOT NULL,
     attributes_json TEXT NOT NULL,
     classifier_json TEXT,
+    pattern_mask INTEGER,
     updated_at REAL NOT NULL,
     PRIMARY KEY (difficulty_id, content_revision, mods, analyzer_version)
 );
@@ -89,9 +91,15 @@ class AnalysisStore:
         self.path = path if path is not None else (data_dir() / "analysis_v2.sqlite")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._mem_lock = threading.RLock()
+        self._compact_cache: dict[tuple[str, str], dict[int, tuple[float, float, int, str]]] = {}
+        self._mod_stars_cache: dict[str, dict[int, float]] = {}
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(_SCHEMA)
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(beatmap_features)").fetchall()}
+            if "pattern_mask" not in cols:
+                conn.execute("ALTER TABLE beatmap_features ADD COLUMN pattern_mask INTEGER")
 
     @contextmanager
     def _connect(self):
@@ -182,26 +190,106 @@ class AnalysisStore:
         return out
 
     def analyzed_diff_ids(self, mods: str = "NM", analyzer_version: str = ANALYZER_VERSION) -> set[int]:
+        return set(self.get_compact_index(mods=mods, analyzer_version=analyzer_version))
+
+    @staticmethod
+    def _compact_entry(record: dict) -> tuple[float, float, int, str]:
+        packed = pack_bae_filter(record) or [0.0, 0.0, 0]
+        return (
+            float(packed[0]),
+            float(packed[1]),
+            int(packed[2]),
+            str(record.get("mods") or "NM"),
+        )
+
+    def _update_compact_cache(self, records: list[dict]) -> None:
+        if not records:
+            return
+        with self._mem_lock:
+            grouped: dict[tuple[str, str], dict[int, tuple[float, float, int, str]]] = {}
+            for rec in records:
+                bid = int(rec.get("difficulty_id") or 0)
+                if not bid:
+                    continue
+                mods_str = str(rec.get("mods") or "NM")
+                ver = str(rec.get("analyzer_version") or ANALYZER_VERSION)
+                key = (mods_str, ver)
+                if key not in self._compact_cache:
+                    continue
+                grouped.setdefault(key, {})[bid] = self._compact_entry(rec)
+            for key, updates in grouped.items():
+                nxt = dict(self._compact_cache[key])
+                nxt.update(updates)
+                self._compact_cache[key] = nxt
+
+    def get_compact_index(
+        self,
+        mods: str = "NM",
+        analyzer_version: str = ANALYZER_VERSION,
+    ) -> dict[int, tuple[float, float, int, str]]:
+        """Return cached {difficulty_id: (bpm, ar, pattern_mask, mods)} without SQLite I/O on repeat calls."""
         mods_str = canonical_mods_str(mods)[0] if mods != "NM" else "NM"
+        ver = str(analyzer_version)
+        key = (mods_str, ver)
+        with self._mem_lock:
+            cached = self._compact_cache.get(key)
+            if cached is not None:
+                return cached
+        fresh: dict[int, tuple[float, float, int, str]] = {}
         with self._connect() as conn:
             cur = conn.execute(
-                "SELECT DISTINCT difficulty_id FROM beatmap_features WHERE mods = ? AND analyzer_version = ?",
-                (mods_str, str(analyzer_version)),
+                """
+                SELECT difficulty_id, bpm_effective, ar_effective, pattern_mask, features_json, patterns_json
+                FROM beatmap_features
+                WHERE mods = ? AND analyzer_version = ?
+                ORDER BY updated_at DESC
+                """,
+                (mods_str, ver),
             )
-            return {int(row[0]) for row in cur.fetchall()}
+            for row in cur.fetchall():
+                bid = int(row["difficulty_id"])
+                if bid in fresh:
+                    continue
+                mask_raw = row["pattern_mask"]
+                if mask_raw is not None:
+                    mask = int(mask_raw)
+                else:
+                    rec = {
+                        "features": json.loads(row["features_json"]),
+                        "patterns": json.loads(row["patterns_json"]),
+                        "attributes": {
+                            "bpm": float(row["bpm_effective"] or 0.0),
+                            "ar": float(row["ar_effective"] or 0.0),
+                        },
+                    }
+                    packed = pack_bae_filter(rec) or [0.0, 0.0, 0]
+                    mask = int(packed[2])
+                fresh[bid] = (
+                    round(float(row["bpm_effective"] or 0.0), 1),
+                    round(float(row["ar_effective"] or 0.0), 2),
+                    mask,
+                    mods_str,
+                )
+        with self._mem_lock:
+            existing = self._compact_cache.get(key)
+            if existing is not None:
+                return existing
+            self._compact_cache[key] = fresh
+            return fresh
 
     def put(self, record: dict) -> None:
         attrs = record.get("attributes") or {}
         now = float(record.get("updated_at") or time.time())
         clf = record.get("classifier")
+        packed = pack_bae_filter(record) or [0.0, 0.0, 0]
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO beatmap_features (
                     difficulty_id, content_revision, mods, analyzer_version,
                     set_id, stars, bpm_effective, ar_effective, cs_effective, od_effective, drain_time_s,
-                    features_json, patterns_json, attributes_json, classifier_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    features_json, patterns_json, attributes_json, classifier_json, pattern_mask, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(difficulty_id, content_revision, mods, analyzer_version) DO UPDATE SET
                     set_id = excluded.set_id,
                     stars = excluded.stars,
@@ -214,6 +302,7 @@ class AnalysisStore:
                     patterns_json = excluded.patterns_json,
                     attributes_json = excluded.attributes_json,
                     classifier_json = excluded.classifier_json,
+                    pattern_mask = excluded.pattern_mask,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -232,58 +321,68 @@ class AnalysisStore:
                     json.dumps(record.get("patterns") or {}, separators=(",", ":")),
                     json.dumps(attrs, separators=(",", ":")),
                     json.dumps(clf, separators=(",", ":")) if clf is not None else None,
+                    int(packed[2]),
                     now,
                 ),
             )
+        self._update_compact_cache([record])
 
     def put_many(self, records: list[dict]) -> None:
         if not records:
             return
-        with self._connect() as conn:
-            for record in records:
-                attrs = record.get("attributes") or {}
-                now = float(record.get("updated_at") or time.time())
-                clf = record.get("classifier")
-                conn.execute(
-                    """
-                    INSERT INTO beatmap_features (
-                        difficulty_id, content_revision, mods, analyzer_version,
-                        set_id, stars, bpm_effective, ar_effective, cs_effective, od_effective, drain_time_s,
-                        features_json, patterns_json, attributes_json, classifier_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(difficulty_id, content_revision, mods, analyzer_version) DO UPDATE SET
-                        set_id = excluded.set_id,
-                        stars = excluded.stars,
-                        bpm_effective = excluded.bpm_effective,
-                        ar_effective = excluded.ar_effective,
-                        cs_effective = excluded.cs_effective,
-                        od_effective = excluded.od_effective,
-                        drain_time_s = excluded.drain_time_s,
-                        features_json = excluded.features_json,
-                        patterns_json = excluded.patterns_json,
-                        attributes_json = excluded.attributes_json,
-                        classifier_json = excluded.classifier_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (
-                        int(record["difficulty_id"]),
-                        str(record["content_revision"]),
-                        str(record["mods"]),
-                        str(record["analyzer_version"]),
-                        int(record.get("set_id") or 0),
-                        float(attrs.get("stars") or 0.0),
-                        float(attrs.get("bpm") or 0.0),
-                        float(attrs.get("ar") or 0.0),
-                        float(attrs.get("cs") or 0.0),
-                        float(attrs.get("od") or 0.0),
-                        float(attrs.get("drain_time_s") or 0.0),
-                        json.dumps(record.get("features") or {}, separators=(",", ":")),
-                        json.dumps(record.get("patterns") or {}, separators=(",", ":")),
-                        json.dumps(attrs, separators=(",", ":")),
-                        json.dumps(clf, separators=(",", ":")) if clf is not None else None,
-                        now,
-                    ),
+        params = []
+        for record in records:
+            attrs = record.get("attributes") or {}
+            now = float(record.get("updated_at") or time.time())
+            clf = record.get("classifier")
+            packed = pack_bae_filter(record) or [0.0, 0.0, 0]
+            params.append(
+                (
+                    int(record["difficulty_id"]),
+                    str(record["content_revision"]),
+                    str(record["mods"]),
+                    str(record["analyzer_version"]),
+                    int(record.get("set_id") or 0),
+                    float(attrs.get("stars") or 0.0),
+                    float(attrs.get("bpm") or 0.0),
+                    float(attrs.get("ar") or 0.0),
+                    float(attrs.get("cs") or 0.0),
+                    float(attrs.get("od") or 0.0),
+                    float(attrs.get("drain_time_s") or 0.0),
+                    json.dumps(record.get("features") or {}, separators=(",", ":")),
+                    json.dumps(record.get("patterns") or {}, separators=(",", ":")),
+                    json.dumps(attrs, separators=(",", ":")),
+                    json.dumps(clf, separators=(",", ":")) if clf is not None else None,
+                    int(packed[2]),
+                    now,
                 )
+            )
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO beatmap_features (
+                    difficulty_id, content_revision, mods, analyzer_version,
+                    set_id, stars, bpm_effective, ar_effective, cs_effective, od_effective, drain_time_s,
+                    features_json, patterns_json, attributes_json, classifier_json, pattern_mask, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(difficulty_id, content_revision, mods, analyzer_version) DO UPDATE SET
+                    set_id = excluded.set_id,
+                    stars = excluded.stars,
+                    bpm_effective = excluded.bpm_effective,
+                    ar_effective = excluded.ar_effective,
+                    cs_effective = excluded.cs_effective,
+                    od_effective = excluded.od_effective,
+                    drain_time_s = excluded.drain_time_s,
+                    features_json = excluded.features_json,
+                    patterns_json = excluded.patterns_json,
+                    attributes_json = excluded.attributes_json,
+                    classifier_json = excluded.classifier_json,
+                    pattern_mask = excluded.pattern_mask,
+                    updated_at = excluded.updated_at
+                """,
+                params,
+            )
+        self._update_compact_cache(records)
 
     def query_candidates(
         self,
@@ -481,17 +580,30 @@ class AnalysisStore:
         mods_key = str(mods or "NM")
         if mods_key == "NM":
             return {}
+        with self._mem_lock:
+            cached = self._mod_stars_cache.get(mods_key)
+            if cached is not None:
+                return cached
         with self._connect() as conn:
             cur = conn.execute(
                 "SELECT difficulty_id, stars FROM mod_stars WHERE mods = ?",
                 (mods_key,),
             )
-            return {int(row[0]): round(float(row[1]), 2) for row in cur.fetchall()}
+            fresh = {int(row[0]): round(float(row[1]), 2) for row in cur.fetchall()}
+        with self._mem_lock:
+            existing = self._mod_stars_cache.get(mods_key)
+            if existing is not None:
+                return existing
+            self._mod_stars_cache[mods_key] = fresh
+            return fresh
 
     def put_mod_stars(self, entries: list[tuple[int, str, float]]) -> None:
         if not entries:
             return
         now = time.time()
+        clean = [(int(bid), str(m), round(float(sr), 2)) for bid, m, sr in entries if bid]
+        if not clean:
+            return
         with self._connect() as conn:
             conn.executemany(
                 """
@@ -501,8 +613,17 @@ class AnalysisStore:
                     stars = excluded.stars,
                     updated_at = excluded.updated_at
                 """,
-                [(int(bid), str(m), round(float(sr), 2), now) for bid, m, sr in entries if bid],
+                [(bid, m, sr, now) for bid, m, sr in clean],
             )
+        with self._mem_lock:
+            grouped: dict[str, dict[int, float]] = {}
+            for bid, m, sr in clean:
+                if m in self._mod_stars_cache:
+                    grouped.setdefault(m, {})[bid] = sr
+            for m, updates in grouped.items():
+                nxt = dict(self._mod_stars_cache[m])
+                nxt.update(updates)
+                self._mod_stars_cache[m] = nxt
 
 
 def get_or_extract(

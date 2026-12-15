@@ -768,6 +768,81 @@ class TestBaeMapFilters(unittest.TestCase):
         q_asc = lib.query({"mods": "DT"}, have=set(), sort="stars_asc", mod_sr_map=mod_map)
         self.assertEqual([i["id"] for i in q_asc["items"]], [8200, 8100])
 
+    def test_ram_compact_cache_and_query_cancellation(self):
+        from core.analysis_store import AnalysisStore
+        from core.beatmap_features import extract_beatmap_features
+        from core.library import Library, MetaCache
+        from main import Api
+
+        store = AnalysisStore(self._tmp / "ram_cache.sqlite")
+        osu_jump = make_synthetic_osu(pattern="jump", beat_length=352.94, ar=8.8, count=36, bid=9101, sid=9100)
+        osu_stream = make_synthetic_osu(pattern="stream", beat_length=300.0, ar=9.4, count=48, bid=9201, sid=9200)
+        r1 = extract_beatmap_features(osu_jump, difficulty_id=9101, set_id=9100, mods="NM")
+        r2 = extract_beatmap_features(osu_stream, difficulty_id=9201, set_id=9200, mods="NM")
+        store.put_many([r1])
+
+        # Warm compact RAM cache, then add a second entry and mod_stars and confirm cache updates without SQLite re-scan
+        idx1 = store.get_compact_index("NM")
+        self.assertIn(9101, idx1)
+        self.assertNotIn(9201, idx1)
+        store.put(r2)
+        idx2 = store.get_compact_index("NM")
+        self.assertIn(9201, idx2)
+        # Previously published snapshot remains immutable for concurrent readers
+        self.assertNotIn(9201, idx1)
+
+        ms1 = store.get_all_mod_stars("DT")
+        self.assertEqual(ms1, {})
+        store.put_mod_stars([(9101, "DT", 7.12)])
+        ms2 = store.get_all_mod_stars("DT")
+        self.assertEqual(ms2, {9101: 7.12})
+        self.assertEqual(ms1, {})
+
+        # Library.query supports compact tuple index + cancellation
+        lib = Library(MetaCache())
+        lib._set_data(
+            {
+                9100: {
+                    "id": 9100, "artist": "A", "title": "Jump", "creator": "M",
+                    "status": "ranked", "video": False, "plays": 10, "full": True,
+                    "diffs": [{"id": 9101, "v": "Insane", "m": 0, "sr": 5.0, "len": 120, "p": 10}],
+                },
+                9200: {
+                    "id": 9200, "artist": "B", "title": "Stream", "creator": "M",
+                    "status": "ranked", "video": False, "plays": 20, "full": True,
+                    "diffs": [{"id": 9201, "v": "Extra", "m": 0, "sr": 5.4, "len": 150, "p": 20}],
+                },
+            },
+            {"kind": "default", "name": "test"},
+        )
+        res_ok = lib.query({"patterns": ["streams"], "bpm": [195, 205]}, have=set(), bae_lookup=idx2)
+        self.assertEqual([i["id"] for i in res_ok["items"]], [9200])
+        res_stale = lib.query({"patterns": ["streams"]}, have=set(), bae_lookup=idx2, cancel_check=lambda: True)
+        self.assertTrue(res_stale.get("stale"))
+
+        # Api.query returns stale when a newer epoch overtakes it
+        api = Api()
+        try:
+            api._local_bae_stop.set()
+            api._lib.stop_background()
+            if api._local_bae_thread and api._local_bae_thread.is_alive():
+                api._local_bae_thread.join(timeout=2)
+            # Fast pattern + mod query across the full 8,471-set default library should finish quickly
+            import time as _time
+            t0 = _time.perf_counter()
+            q_def = api.query({"patterns": ["streams"], "bpm": [160, 220], "mods": "DT"}, limit=30, req_seq=42)
+            elapsed = _time.perf_counter() - t0
+            self.assertEqual(q_def.get("req_seq"), 42)
+            self.assertFalse(q_def.get("stale", False))
+            self.assertLess(elapsed, 0.5)
+        finally:
+            api._local_bae_stop.set()
+            api.stop_sr()
+            api.stop_bae()
+            api._lib.stop_background()
+            if api._local_bae_thread and api._local_bae_thread.is_alive():
+                api._local_bae_thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,21 @@ All notable changes to **osu! Map Downloader** are documented in this file.
 
 ---
 
+## [v0.4.2] — 2026-12-16
+
+### Improved (Low-End PC Performance)
+- **Stale query cancellation & single-flight filter coalescing:**
+  - Rapid slider dragging and filter/mod toggling no longer queue up sequential intermediate searches — pending changes coalesce into the latest query only, aborting superseded Python scans mid-flight.
+  - `settings.json` saves are debounced out of the hot path, initial list page size is `30` cards for faster DOM rendering, and background status refreshes pause during active filter interaction.
+- **In-memory compact index & single-pass `Library.query()`:**
+  - Added an immutable-snapshot RAM cache (`get_compact_index`, `pattern_mask` column, cached `mod_stars`) eliminating repeated SQLite queries and thousands of `json.loads()` calls per filter change.
+  - Unified filtering and coverage counting into a single traversal of `sets` with cached lowercase search text (`_hay`).
+- **Non-blocking mod SR updates & CPU-aware background throttling:**
+  - Removed blocking thread `join()` in `calc_visible_sr()` and cached the `Songs/` directory index.
+  - Local background indexers scale workers to CPU core count and yield briefly while the user is actively changing filters.
+
+---
+
 ## [v0.4.1] — 2026-12-15
 
 ### Added & Improved

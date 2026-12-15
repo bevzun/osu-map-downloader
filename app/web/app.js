@@ -16,6 +16,7 @@
   const MOD_ORDER = ["HD", "HR", "DT", "EZ", "HT", "FL"];
   const MOD_BUTTONS = ["NM", "HD", "HR", "DT", "EZ", "HT", "FL"];
   const MODE_NAMES = ["osu", "taiko", "catch", "mania"];
+  const PAGE_SIZE = 30;
   const STATUS_GROUPS = {
     ranked: "ranked",
     approved: "ranked",
@@ -67,8 +68,15 @@
     lastSrVersion: 0,
     pendingSrBids: new Set(),
     srRequeryTimer: null,
+    srFetchTimer: null,
     pollTimer: null,
     queryTimer: null,
+    saveFiltersTimer: null,
+    querySeq: 0,
+    queryInFlight: false,
+    queuedQueryReset: null,
+    lastFilterInputAt: 0,
+    lastBgRefreshAt: 0,
     logSig: "",
     loadErrSticky: "",
     mods: [],
@@ -262,7 +270,7 @@
   }
 
   // ---------------------------------------------------------------- dual sliders
-  function setupDual(containerId, formatFn, onCommit) {
+  function setupDual(containerId, formatFn, onCommit, onRelease) {
     const box = $(containerId);
     const inputs = $$("input[type='range']", box);
     const lo = inputs[0];
@@ -294,6 +302,7 @@
         lo.value = hi.value;
       }
       updateVisual();
+      state.lastFilterInputAt = Date.now();
       onCommit();
     });
 
@@ -302,8 +311,20 @@
         hi.value = lo.value;
       }
       updateVisual();
+      state.lastFilterInputAt = Date.now();
       onCommit();
     });
+
+    if (typeof onRelease === "function") {
+      lo.addEventListener("change", () => {
+        state.lastFilterInputAt = Date.now();
+        onRelease();
+      });
+      hi.addEventListener("change", () => {
+        state.lastFilterInputAt = Date.now();
+        onRelease();
+      });
+    }
 
     return {
       set(a, b) {
@@ -524,16 +545,28 @@
     btn.textContent = state.dlRunning ? ("+ " + t("dl_enqueue")) : ("⬇ " + t("download"));
   }
 
-  function scheduleFilterChange(delay = 140) {
-    clearTimeout(state.queryTimer);
-    state.queryTimer = setTimeout(async () => {
-      const f = getFilters();
+  function scheduleSaveFilters(delay = 900) {
+    clearTimeout(state.saveFiltersTimer);
+    state.saveFiltersTimer = setTimeout(async () => {
+      if (!api()) return;
       try {
-        await api().save_filters(f);
+        await api().save_filters(getFilters());
       } catch (e) {
         // Ignore transient save error
       }
-      await refreshQuery(true);
+    }, delay);
+  }
+
+  function scheduleFilterChange(delay = 140) {
+    state.lastFilterInputAt = Date.now();
+    clearTimeout(state.queryTimer);
+    clearTimeout(state.srFetchTimer);
+    clearTimeout(state.srRequeryTimer);
+    state.srReqId++;
+    state.pendingSrBids.clear();
+    scheduleSaveFilters(900);
+    state.queryTimer = setTimeout(() => {
+      refreshQuery(true);
     }, delay);
   }
 
@@ -587,13 +620,27 @@
     }
   }
 
-  async function requestVisibleModSr(itemsSubset, resetPending = true) {
+  function scheduleVisibleModSr(itemsSubset, resetPending = true, delay = 110) {
+    clearTimeout(state.srFetchTimer);
+    if (!api() || typeof api().calc_visible_sr !== "function" || !hasSrChangingMod(state.mods)) {
+      if (!hasSrChangingMod(state.mods)) state.pendingSrBids.clear();
+      return;
+    }
+    const seqAtSchedule = state.querySeq;
+    state.srFetchTimer = setTimeout(() => {
+      if (seqAtSchedule !== state.querySeq || state.queryInFlight) return;
+      requestVisibleModSr(itemsSubset, resetPending, seqAtSchedule);
+    }, delay);
+  }
+
+  async function requestVisibleModSr(itemsSubset, resetPending = true, expectedQuerySeq = null) {
     const reqId = ++state.srReqId;
     if (resetPending) state.pendingSrBids.clear();
     if (!api() || typeof api().calc_visible_sr !== "function" || !hasSrChangingMod(state.mods)) {
       if (!hasSrChangingMod(state.mods)) state.pendingSrBids.clear();
       return;
     }
+    if (expectedQuerySeq !== null && expectedQuerySeq !== state.querySeq) return;
     const sourceItems = resetPending ? (itemsSubset || []) : renderedItems;
     const payload = [];
     for (const it of sourceItems) {
@@ -612,6 +659,7 @@
     try {
       const res = await api().calc_visible_sr(payload, state.mods);
       if (reqId !== state.srReqId) return;
+      if (expectedQuerySeq !== null && expectedQuerySeq !== state.querySeq) return;
       if (res && res.values) {
         applyModSrMap(res.values);
       }
@@ -622,34 +670,56 @@
 
   async function refreshQuery(reset = true) {
     if (!api()) return;
-    const f = getFilters();
-    const sort = $("#sort").value || "plays";
-    const limit = reset ? 60 : Math.max(60, state.shownCount || 60);
-    const res = await api().query(f, sort, 0, limit);
-    state.lastQuery = res;
-    state.totalSets = res.total_sets;
-    state.lastVersion = res.version;
-    renderedItems.length = 0;
-    renderedItems.push(...(res.items || []));
-    state.shownCount = renderedItems.length;
+    const mySeq = ++state.querySeq;
+    clearTimeout(state.srFetchTimer);
+    clearTimeout(state.srRequeryTimer);
+    if (state.queryInFlight) {
+      state.queuedQueryReset = (state.queuedQueryReset === true) || Boolean(reset);
+      return;
+    }
+    state.queryInFlight = true;
+    try {
+      const f = getFilters();
+      const sort = $("#sort").value || "plays";
+      const limit = reset ? PAGE_SIZE : Math.max(PAGE_SIZE, state.shownCount || PAGE_SIZE);
+      const res = await api().query(f, sort, 0, limit);
+      if (!res || res.stale || mySeq !== state.querySeq || state.queuedQueryReset !== null) {
+        return;
+      }
+      state.lastQuery = res;
+      state.totalSets = res.total_sets;
+      state.lastVersion = res.version;
+      renderedItems.length = 0;
+      renderedItems.push(...(res.items || []));
+      state.shownCount = renderedItems.length;
 
-    renderSummary(res);
-    renderListHeadAndMore(res);
-    renderSourceUI();
-    rerenderListItems();
-    requestVisibleModSr(renderedItems, true);
-    if (reset && state.expanded.size > 0) {
-      for (const sid of state.expanded.keys()) {
-        if (findItemById(sid)) loadSetDetails(sid);
+      renderSummary(res);
+      renderListHeadAndMore(res);
+      renderSourceUI();
+      rerenderListItems();
+      scheduleVisibleModSr(renderedItems, true, hasSrChangingMod(state.mods) ? 100 : 0);
+      if (reset && state.expanded.size > 0) {
+        for (const sid of state.expanded.keys()) {
+          if (findItemById(sid)) loadSetDetails(sid);
+        }
+      }
+    } finally {
+      state.queryInFlight = false;
+      if (state.queuedQueryReset !== null) {
+        const nextReset = state.queuedQueryReset;
+        state.queuedQueryReset = null;
+        refreshQuery(nextReset);
       }
     }
   }
 
   async function loadMore() {
-    if (!api() || !state.lastQuery) return;
+    if (!api() || !state.lastQuery || state.queryInFlight) return;
+    const seqBefore = state.querySeq;
     const f = getFilters();
     const sort = $("#sort").value || "plays";
-    const res = await api().query(f, sort, state.shownCount, 60);
+    const res = await api().query(f, sort, state.shownCount, PAGE_SIZE);
+    if (!res || res.stale || seqBefore !== state.querySeq) return;
     state.lastQuery = res;
     state.totalSets = res.total_sets;
     const newItems = res.items || [];
@@ -662,7 +732,7 @@
     list.appendChild(frag);
     state.shownCount = renderedItems.length;
     renderListHeadAndMore(res);
-    requestVisibleModSr(newItems, false);
+    scheduleVisibleModSr(newItems, false, 60);
   }
 
   function renderSummary(res) {
@@ -1732,9 +1802,16 @@
 
       renderStatus(st);
 
-      if (st.version !== state.lastVersion || loadFinished || dlFinished) {
+      if (loadFinished || dlFinished) {
         if (loadFinished) state.expanded.clear();
         await refreshQuery(loadFinished);
+      } else if (st.version !== state.lastVersion) {
+        const now = Date.now();
+        const userActive = state.queryInFlight || state.queuedQueryReset !== null || (now - state.lastFilterInputAt) < 2500;
+        if (!userActive && (now - state.lastBgRefreshAt) >= 2500) {
+          state.lastBgRefreshAt = now;
+          await refreshQuery(false);
+        }
       }
       if (st.sr_version != null && st.sr_version !== state.lastSrVersion) {
         state.lastSrVersion = st.sr_version;
@@ -1869,7 +1946,8 @@
         else if (b >= 10) $("#srVal").textContent = `${a.toFixed(1)}★+`;
         else $("#srVal").textContent = `${a.toFixed(1)} – ${b.toFixed(1)}★`;
       },
-      () => scheduleFilterChange(120)
+      () => scheduleFilterChange(240),
+      () => scheduleFilterChange(25)
     );
 
     lenSlider = setupDual(
@@ -1880,14 +1958,15 @@
         else if (b >= 600) $("#lenVal").textContent = `${fmtTime(a)}+`;
         else $("#lenVal").textContent = `${fmtTime(a)} – ${fmtTime(b)}`;
       },
-      () => scheduleFilterChange(120)
+      () => scheduleFilterChange(240),
+      () => scheduleFilterChange(25)
     );
 
     // Chips
     $$("#modeChips .chip, #statusChips .chip").forEach((chip) => {
       chip.addEventListener("click", () => {
         chip.classList.toggle("on");
-        scheduleFilterChange(60);
+        scheduleFilterChange(90);
       });
     });
 
@@ -1895,13 +1974,17 @@
       chip.addEventListener("click", () => {
         chip.classList.toggle("on");
         updateStyleFilterUI();
-        scheduleFilterChange(60);
+        scheduleFilterChange(90);
       });
     });
 
     $("#styleMin").addEventListener("input", () => {
       updateStyleFilterUI();
-      scheduleFilterChange(120);
+      scheduleFilterChange(220);
+    });
+    $("#styleMin").addEventListener("change", () => {
+      updateStyleFilterUI();
+      scheduleFilterChange(25);
     });
 
     $("#btnAnalyzeStyles").addEventListener("click", async () => {
@@ -1917,7 +2000,7 @@
       chip.addEventListener("click", () => {
         chip.classList.toggle("on");
         updatePatternFilterUI();
-        scheduleFilterChange(60);
+        scheduleFilterChange(90);
       });
     });
 
@@ -1940,12 +2023,12 @@
     });
 
     // Inputs & toggles
-    $("#minPlays").addEventListener("input", () => scheduleFilterChange(150));
-    $("#bpmMin").addEventListener("input", () => scheduleFilterChange(150));
-    $("#bpmMax").addEventListener("input", () => scheduleFilterChange(150));
-    $("#arMin").addEventListener("input", () => scheduleFilterChange(150));
-    $("#arMax").addEventListener("input", () => scheduleFilterChange(150));
-    $("#search").addEventListener("input", () => scheduleFilterChange(150));
+    $("#minPlays").addEventListener("input", () => scheduleFilterChange(200));
+    $("#bpmMin").addEventListener("input", () => scheduleFilterChange(200));
+    $("#bpmMax").addEventListener("input", () => scheduleFilterChange(200));
+    $("#arMin").addEventListener("input", () => scheduleFilterChange(200));
+    $("#arMax").addEventListener("input", () => scheduleFilterChange(200));
+    $("#search").addEventListener("input", () => scheduleFilterChange(200));
     $("#optVideo").addEventListener("change", () => scheduleFilterChange(40));
     $("#optPlayedOnly").addEventListener("change", () => scheduleFilterChange(40));
     $$("#listViewTabs button").forEach((btn) => {
@@ -1961,12 +2044,21 @@
       state.autoCollection = $("#optAutoCollection").checked;
       await api().set_auto_collection(state.autoCollection);
     });
-    $("#sort").addEventListener("change", () => refreshQuery(true));
+    $("#sort").addEventListener("change", () => {
+      state.lastFilterInputAt = Date.now();
+      refreshQuery(true);
+    });
 
     $$("#globalMods .mod-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
+        state.lastFilterInputAt = Date.now();
+        clearTimeout(state.srFetchTimer);
+        clearTimeout(state.srRequeryTimer);
+        state.srReqId++;
+        state.pendingSrBids.clear();
         state.mods = toggleModList(state.mods, btn.dataset.mod);
         renderGlobalMods();
+        scheduleSaveFilters(900);
         for (const [sid, entry] of state.expanded.entries()) {
           entry.mods = null;
           loadSetDetails(sid);

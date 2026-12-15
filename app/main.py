@@ -113,6 +113,11 @@ class Api:
         self._sr_thread: threading.Thread | None = None
         self._sr_run_id = 0
         self._sr_version = 0
+        self._query_epoch_lock = threading.Lock()
+        self._query_epoch = 0
+        self._last_ui_activity = 0.0
+        self._songs_dir_lock = threading.Lock()
+        self._songs_dir_index_cache: tuple[str, dict[int, list[Path]]] | None = None
         self._last_dl_ids: set[int] = set()
         self._auto_col_result: dict | None = None
         self._updater = Updater()
@@ -146,8 +151,28 @@ class Api:
     def _songs_dir(self) -> str:
         return self._settings.get("songs_dir") or ""
 
+    def _touch_ui_activity(self) -> None:
+        self._last_ui_activity = time.monotonic()
+
+    def _yield_if_ui_active(self) -> None:
+        if (time.monotonic() - self._last_ui_activity) < 1.2:
+            time.sleep(0.05)
+
+    def _get_songs_dir_index(self) -> dict[int, list[Path]]:
+        songs_dir = self._songs_dir()
+        if not songs_dir:
+            return {}
+        with self._songs_dir_lock:
+            cached = self._songs_dir_index_cache
+            if cached is not None and cached[0] == songs_dir:
+                return cached[1]
+        built = _index_songs_dirs(songs_dir)
+        with self._songs_dir_lock:
+            self._songs_dir_index_cache = (songs_dir, built)
+        return built
+
     def _start_local_style_scan(self):
-        self._lib.start_local_style_scan(self._pp, self._songs_dir())
+        self._lib.start_local_style_scan(self._pp, self._songs_dir(), yield_fn=self._yield_if_ui_active)
 
     def _start_local_bae_scan(self):
         """Index installed Songs/ & osu_cache/ into analysis_v2.sqlite with zero network traffic."""
@@ -166,7 +191,7 @@ class Api:
         stop = self._local_bae_stop = threading.Event()
 
         def coordinator():
-            set_dirs_by_id = _index_songs_dirs(songs_dir)
+            set_dirs_by_id = self._get_songs_dir_index()
             cached_bids: set[int] = set()
             cache_dir = data_dir() / "osu_cache"
             if cache_dir.is_dir():
@@ -193,6 +218,9 @@ class Api:
             def worker():
                 nonlocal updated
                 while not stop.is_set():
+                    self._yield_if_ui_active()
+                    if stop.is_set():
+                        return
                     try:
                         sid, bid, ver = work_q.get_nowait()
                     except queue.Empty:
@@ -228,7 +256,9 @@ class Api:
                         except OSError:
                             return
 
-            n_workers = min(4, os.cpu_count() or 2, len(local_todo))
+            cpu_n = os.cpu_count() or 2
+            max_local = 1 if cpu_n <= 2 else (2 if cpu_n <= 4 else 4)
+            n_workers = min(max_local, len(local_todo))
             workers = [threading.Thread(target=worker, daemon=True) for _ in range(n_workers)]
             for w in workers:
                 w.start()
@@ -354,6 +384,8 @@ class Api:
         return self.init()
 
     def rescan_songs(self):
+        with self._songs_dir_lock:
+            self._songs_dir_index_cache = None
         self._have, self._failed_import = scan_have(self._songs_dir())
         return len(self._have)
 
@@ -433,16 +465,16 @@ class Api:
             traceback.print_exc()
             self._load = {"busy": False, "stage": "error", "n": 0, "error": "unknown", "detail": str(e)}
 
-    def _bae_lookup_for_filters(self, filters) -> tuple[dict[int, dict] | None, set[int]]:
+    def _bae_lookup_for_filters(self, filters) -> tuple[dict[int, tuple] | None, set[int]]:
         f = self._lib.parse_filters(filters)
         mods_str = f["mods"]
-        nm_ids = self._analysis_store.analyzed_diff_ids(mods="NM", analyzer_version=ANALYZER_VERSION)
+        nm_index = self._analysis_store.get_compact_index(mods="NM", analyzer_version=ANALYZER_VERSION)
+        mod_index: dict[int, tuple] | None = None
         if mods_str == "NM":
-            mod_ids: set[int] = set()
-            analyzed_ids = nm_ids
+            analyzed_ids = set(nm_index)
         else:
-            mod_ids = self._analysis_store.analyzed_diff_ids(mods=mods_str, analyzer_version=ANALYZER_VERSION)
-            analyzed_ids = nm_ids | mod_ids
+            mod_index = self._analysis_store.get_compact_index(mods=mods_str, analyzer_version=ANALYZER_VERSION)
+            analyzed_ids = set(nm_index) | set(mod_index) if mod_index else set(nm_index)
         need_lookup = bool(
             f["patterns"]
             or f["bpm"][0] is not None or f["bpm"][1] is not None
@@ -450,20 +482,11 @@ class Api:
         )
         if not need_lookup:
             return None, analyzed_ids
-        with self._lib.lock:
-            all_osu_bids = [
-                int(d["id"])
-                for s in self._lib.sets.values()
-                for d in s.get("diffs") or []
-                if d.get("id") and d.get("m") == 0
-            ]
-        nm_bids = [bid for bid in all_osu_bids if bid in nm_ids]
-        lookup = self._analysis_store.get_many_latest(nm_bids, mods="NM", analyzer_version=ANALYZER_VERSION)
-        if mods_str != "NM" and mod_ids:
-            mod_bids = [bid for bid in all_osu_bids if bid in mod_ids]
-            if mod_bids:
-                lookup.update(self._analysis_store.get_many_latest(mod_bids, mods=mods_str, analyzer_version=ANALYZER_VERSION))
-        return lookup, analyzed_ids
+        if mods_str != "NM" and mod_index:
+            merged = dict(nm_index)
+            merged.update(mod_index)
+            return merged, analyzed_ids
+        return nm_index, analyzed_ids
 
     def _mod_sr_map_for_filters(self, filters) -> dict[int, float] | None:
         sr_key, _ = sr_mods_key((filters or {}).get("mods"))
@@ -472,10 +495,18 @@ class Api:
         return self._analysis_store.get_all_mod_stars(sr_key)
 
     # ---------------------------------------------------------- data
-    def query(self, filters, sort="plays", offset=0, limit=60):
+    def query(self, filters, sort="plays", offset=0, limit=60, req_seq=None):
+        self._touch_ui_activity()
+        with self._query_epoch_lock:
+            self._query_epoch += 1
+            my_epoch = self._query_epoch
         bae_lookup, bae_analyzed_ids = self._bae_lookup_for_filters(filters)
+        if self._query_epoch != my_epoch:
+            return {"stale": True, "req_seq": req_seq}
         mod_sr_map = self._mod_sr_map_for_filters(filters)
-        return self._lib.query(
+        if self._query_epoch != my_epoch:
+            return {"stale": True, "req_seq": req_seq}
+        res = self._lib.query(
             filters,
             self._have,
             self._blocked() - self._have,
@@ -485,7 +516,11 @@ class Api:
             bae_lookup=bae_lookup,
             bae_analyzed_ids=bae_analyzed_ids,
             mod_sr_map=mod_sr_map,
+            cancel_check=lambda: self._query_epoch != my_epoch,
         )
+        if isinstance(res, dict) and req_seq is not None:
+            res["req_seq"] = req_seq
+        return res
 
     def set_details(self, set_id, mods=None, filters=None, show_all=False):
         try:
@@ -705,7 +740,7 @@ class Api:
         need_songs_index = any(sid in have for sid, _, _ in todo)
 
         def coordinator():
-            set_dirs_by_id = _index_songs_dirs(songs) if need_songs_index else {}
+            set_dirs_by_id = self._get_songs_dir_index() if need_songs_index else {}
             work_q: queue.Queue[tuple[int, int, str]] = queue.Queue()
             for item in todo:
                 work_q.put(item)
@@ -825,6 +860,7 @@ class Api:
         return {str(k): v for k, v in found.items()}
 
     def calc_visible_sr(self, items, mods=None):
+        self._touch_ui_activity()
         sr_key, mod_bits = sr_mods_key(mods)
         if sr_key == "NM" or not items:
             self.stop_sr()
@@ -851,7 +887,8 @@ class Api:
             return {"sr_key": sr_key, "values": {}, "pending": 0}
 
         all_bids = [bid for _, bid, _ in ordered_items]
-        values: dict[int, float] = self._analysis_store.get_mod_stars(all_bids, sr_key)
+        cached_map = self._analysis_store.get_all_mod_stars(sr_key)
+        values: dict[int, float] = {bid: cached_map[bid] for bid in all_bids if bid in cached_map}
 
         have = set(self._have)
         cache_dir = data_dir() / "osu_cache"
@@ -872,7 +909,7 @@ class Api:
 
         if local_todo:
             need_songs = any(sid in have for sid, _, _ in local_todo)
-            set_dirs_by_id = _index_songs_dirs(self._songs_dir()) if need_songs else {}
+            set_dirs_by_id = self._get_songs_dir_index() if need_songs else {}
 
             def _calc_local(entry: tuple[int, int, str]) -> tuple[int, int, str, float | None]:
                 sid, bid, ver = entry
@@ -887,7 +924,8 @@ class Api:
                 return sid, bid, ver, sr_val
 
             new_entries: list[tuple[int, str, float]] = []
-            with ThreadPoolExecutor(max_workers=min(4, len(local_todo))) as pool:
+            max_local = min(2 if (os.cpu_count() or 2) <= 4 else 4, len(local_todo))
+            with ThreadPoolExecutor(max_workers=max_local) as pool:
                 for sid, bid, ver, sr_val in pool.map(_calc_local, local_todo):
                     if sr_val is not None:
                         values[bid] = sr_val
@@ -898,7 +936,6 @@ class Api:
                 self._analysis_store.put_mod_stars(new_entries)
 
         with self._sr_lock:
-            prev_thread = self._sr_thread
             self._sr_stop.set()
             self._sr_run_id += 1
             run_id = self._sr_run_id
@@ -907,9 +944,6 @@ class Api:
                 return {"sr_key": sr_key, "values": {str(k): v for k, v in values.items()}, "pending": 0}
             self._sr_stop = threading.Event()
             stop = self._sr_stop
-
-        if prev_thread and prev_thread.is_alive():
-            prev_thread.join(timeout=1.5)
 
         def sr_coordinator():
             work_q: queue.Queue[tuple[int, int, str]] = queue.Queue()
@@ -941,7 +975,7 @@ class Api:
                     if raw is None or stop.is_set():
                         continue
                     sr_val = calc_sr_from_bytes(raw, mod_bits)
-                    if sr_val is None:
+                    if sr_val is None or stop.is_set():
                         continue
                     flush_batch: list[tuple[int, str, float]] | None = None
                     with batch_lock:
@@ -952,7 +986,7 @@ class Api:
                     if flush_batch:
                         _flush(flush_batch)
 
-            n_workers = min(6, len(remote_todo))
+            n_workers = min(4 if (os.cpu_count() or 4) <= 4 else 6, len(remote_todo))
             workers = [threading.Thread(target=worker, daemon=True) for _ in range(n_workers)]
             for w in workers:
                 w.start()
@@ -961,7 +995,7 @@ class Api:
             with batch_lock:
                 rem = list(pending_sr)
                 pending_sr.clear()
-            if rem:
+            if rem and not stop.is_set():
                 _flush(rem)
 
         t = threading.Thread(target=sr_coordinator, daemon=True)

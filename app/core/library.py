@@ -40,6 +40,42 @@ MB = 1024 * 1024
 DEFAULT_SIZE_MODEL = {"base": 1.6 * MB, "per_sec": 0.030 * MB, "video_per_sec": 0.110 * MB}
 
 
+_PATTERN_BIT = {key: (1 << idx) for idx, key in enumerate(PATTERN_KEYS)}
+
+
+def _patterns_to_mask(wanted: set[str] | None) -> int:
+    mask = 0
+    if not wanted:
+        return 0
+    for key in wanted:
+        mask |= _PATTERN_BIT.get(key, 0)
+    return mask
+
+
+def _unpack_bae_entry(entry) -> tuple[float, float, int, str] | None:
+    """Return (bpm, ar, pattern_mask, mods_str) from either a compact tuple or full BAE dict."""
+    if isinstance(entry, tuple) and len(entry) >= 3:
+        return (
+            float(entry[0] or 0.0),
+            float(entry[1] or 0.0),
+            int(entry[2] or 0),
+            str(entry[3] if len(entry) >= 4 else "NM"),
+        )
+    if isinstance(entry, dict):
+        attrs = entry.get("attributes") or {}
+        mask = 0
+        for key, bit in _PATTERN_BIT.items():
+            if matches_patterns(entry, {key}):
+                mask |= bit
+        return (
+            float(attrs.get("bpm", 0.0) or 0.0),
+            float(attrs.get("ar", 0.0) or 0.0),
+            mask,
+            str(entry.get("mods", "NM") or "NM"),
+        )
+    return None
+
+
 def read_json_gz(path: Path):
     with gzip.open(path, "rt", encoding="utf-8") as f:
         return json.load(f)
@@ -270,6 +306,7 @@ class Library:
             for k in ("artist", "title", "creator", "status", "video"):
                 s[k] = meta.get(k, s.get(k))
             s["full"] = True
+            s.pop("_hay", None)
         for d in s.get("diffs") or []:
             if d.get("m") == 0 and d.get("id") and not d.get("st"):
                 st = self.style_cache.get(d["id"])
@@ -469,11 +506,10 @@ class Library:
         return estimate_sr_for_mods(base_sr, sr_key), False, eff_len
 
     @classmethod
-    def _diff_base_ok(
+    def _diff_non_bae_ok(
         cls,
         d: dict,
         f: dict,
-        bae_lookup: dict[int, dict] | None = None,
         mod_sr_map: dict[int, float] | None = None,
     ) -> bool:
         if d["m"] not in f["modes"]:
@@ -485,44 +521,68 @@ class Library:
         lo, hi = f["len"]
         if eff_len < lo or (hi is not None and eff_len > hi):
             return False
-        bpm_lo, bpm_hi = f.get("bpm") or (None, None)
-        ar_lo, ar_hi = f.get("ar") or (None, None)
-        if bpm_lo is not None or bpm_hi is not None or ar_lo is not None or ar_hi is not None:
-            if d["m"] != 0:
-                return False
-            bid = int(d.get("id") or 0)
-            mods_str = f.get("mods", "NM")
-            rec = bae_lookup.get(bid) if (bae_lookup and bid) else None
-            if rec is not None:
-                attrs = rec.get("attributes") or {}
-                bpm_val = float(attrs.get("bpm", 0.0) or 0.0)
-                ar_val = float(attrs.get("ar", 0.0) or 0.0)
-                if rec.get("mods", "NM") != mods_str:
-                    bpm_val, ar_val = adjust_bpm_ar_for_mods(bpm_val, ar_val, mods_str)
-            elif isinstance(d.get("bf"), (list, tuple)) and len(d["bf"]) >= 3:
-                bpm_val, ar_val = adjust_bpm_ar_for_mods(float(d["bf"][0] or 0.0), float(d["bf"][1] or 0.0), mods_str)
-            else:
-                return False
-            if bpm_lo is not None and bpm_val < bpm_lo:
-                return False
-            if bpm_hi is not None and bpm_val > bpm_hi:
-                return False
-            if ar_lo is not None and ar_val < ar_lo:
-                return False
-            if ar_hi is not None and ar_val > ar_hi:
-                return False
         return True
 
     @classmethod
-    def _diff_ok(
+    def _diff_bae_attrs_ok(
         cls,
         d: dict,
         f: dict,
-        bae_lookup: dict[int, dict] | None = None,
+        bae_lookup: dict[int, dict | tuple] | None = None,
+    ) -> bool:
+        bpm_lo, bpm_hi = f.get("bpm") or (None, None)
+        ar_lo, ar_hi = f.get("ar") or (None, None)
+        if bpm_lo is None and bpm_hi is None and ar_lo is None and ar_hi is None:
+            return True
+        if d["m"] != 0:
+            return False
+        bid = int(d.get("id") or 0)
+        mods_str = f.get("mods", "NM")
+        raw_rec = bae_lookup.get(bid) if (bae_lookup and bid) else None
+        if raw_rec is not None:
+            if isinstance(raw_rec, tuple) and len(raw_rec) >= 3:
+                bpm_val = float(raw_rec[0] or 0.0)
+                ar_val = float(raw_rec[1] or 0.0)
+                rec_mods = str(raw_rec[3] if len(raw_rec) >= 4 else "NM")
+            else:
+                attrs = raw_rec.get("attributes") or {}
+                bpm_val = float(attrs.get("bpm", 0.0) or 0.0)
+                ar_val = float(attrs.get("ar", 0.0) or 0.0)
+                rec_mods = str(raw_rec.get("mods", "NM") or "NM")
+            if rec_mods != mods_str:
+                bpm_val, ar_val = adjust_bpm_ar_for_mods(bpm_val, ar_val, mods_str)
+        elif isinstance(d.get("bf"), (list, tuple)) and len(d["bf"]) >= 3:
+            bpm_val, ar_val = adjust_bpm_ar_for_mods(float(d["bf"][0] or 0.0), float(d["bf"][1] or 0.0), mods_str)
+        else:
+            return False
+        if bpm_lo is not None and bpm_val < bpm_lo:
+            return False
+        if bpm_hi is not None and bpm_val > bpm_hi:
+            return False
+        if ar_lo is not None and ar_val < ar_lo:
+            return False
+        if ar_hi is not None and ar_val > ar_hi:
+            return False
+        return True
+
+    @classmethod
+    def _diff_base_ok(
+        cls,
+        d: dict,
+        f: dict,
+        bae_lookup: dict[int, dict | tuple] | None = None,
         mod_sr_map: dict[int, float] | None = None,
     ) -> bool:
-        if not cls._diff_base_ok(d, f, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map):
-            return False
+        return cls._diff_non_bae_ok(d, f, mod_sr_map=mod_sr_map) and cls._diff_bae_attrs_ok(d, f, bae_lookup=bae_lookup)
+
+    @classmethod
+    def _diff_style_pat_ok(
+        cls,
+        d: dict,
+        f: dict,
+        bae_lookup: dict[int, dict | tuple] | None = None,
+        pat_mask: int | None = None,
+    ) -> bool:
         if f["styles"]:
             if d["m"] != 0:
                 return False
@@ -532,16 +592,33 @@ class Library:
             if d["m"] != 0:
                 return False
             bid = int(d.get("id") or 0)
-            rec = bae_lookup.get(bid) if (bae_lookup and bid) else None
-            if rec is not None:
-                if not matches_patterns(rec, f["patterns"]):
+            raw_rec = bae_lookup.get(bid) if (bae_lookup and bid) else None
+            if raw_rec is not None:
+                if isinstance(raw_rec, tuple) and len(raw_rec) >= 3:
+                    mask = pat_mask if pat_mask is not None else _patterns_to_mask(f["patterns"])
+                    if not (int(raw_rec[2]) & mask):
+                        return False
+                elif not matches_patterns(raw_rec, f["patterns"]):
                     return False
             elif isinstance(d.get("bf"), (list, tuple)) and len(d["bf"]) >= 3:
-                if not matches_patterns_compact(d["bf"], f["patterns"]):
+                mask = pat_mask if pat_mask is not None else _patterns_to_mask(f["patterns"])
+                if not (int(d["bf"][2]) & mask):
                     return False
             else:
                 return False
         return True
+
+    @classmethod
+    def _diff_ok(
+        cls,
+        d: dict,
+        f: dict,
+        bae_lookup: dict[int, dict | tuple] | None = None,
+        mod_sr_map: dict[int, float] | None = None,
+    ) -> bool:
+        return cls._diff_base_ok(d, f, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map) and cls._diff_style_pat_ok(
+            d, f, bae_lookup=bae_lookup
+        )
 
     @staticmethod
     def _candidate_diffs(s: dict, f: dict) -> list[dict]:
@@ -574,7 +651,10 @@ class Library:
         if s.get("plays", 0) < f["min_plays"]:
             return False
         if f["search"]:
-            hay = f"{s['artist']} {s['title']} {s['creator']} {s['id']}".lower()
+            hay = s.get("_hay")
+            if hay is None:
+                hay = f"{s['artist']} {s['title']} {s['creator']} {s['id']}".lower()
+                s["_hay"] = hay
             if not all(w in hay for w in f["search"]):
                 return False
         return True
@@ -738,23 +818,30 @@ class Library:
         return out
 
     def query(self, raw: dict, have: set[int], blocked: set[int] = frozenset(), sort: str = "plays",
-              offset: int = 0, limit: int = 100, bae_lookup: dict[int, dict] | None = None,
+              offset: int = 0, limit: int = 100, bae_lookup: dict[int, dict | tuple] | None = None,
               bae_analyzed_ids: set[int] | None = None, resolve_mod_sr=None,
-              mod_sr_map: dict[int, float] | None = None) -> dict:
+              mod_sr_map: dict[int, float] | None = None, cancel_check=None) -> dict:
         f = self.parse_filters(raw)
-        bae_filter_active = bool(
-            f["patterns"]
-            or f["bpm"][0] is not None or f["bpm"][1] is not None
+        has_bpm_ar = (
+            f["bpm"][0] is not None or f["bpm"][1] is not None
             or f["ar"][0] is not None or f["ar"][1] is not None
         )
+        bae_filter_active = bool(f["patterns"] or has_bpm_ar)
+        has_style_or_pat = bool(f["styles"] or f["patterns"])
+        pat_mask = _patterns_to_mask(f["patterns"])
         known_bae = bae_analyzed_ids if bae_analyzed_ids is not None else (set(bae_lookup) if bae_lookup else set())
-        with self.lock:
-            base_matched = [s for s in self.sets.values() if self.matches_base(s, f, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map)]
-            if f["styles"] or f["patterns"]:
-                matched = [s for s in base_matched if self.matching_diffs(s, f, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map)]
-            else:
-                matched = base_matched
 
+        def _diff_has_bae(d: dict) -> bool:
+            bid = d.get("id")
+            if not bid:
+                return False
+            if int(bid) in known_bae:
+                return True
+            return isinstance(d.get("bf"), (list, tuple)) and len(d["bf"]) >= 3
+
+        with self.lock:
+            matched: list[dict] = []
+            matched_diffs_by_sid: dict[int, list[dict]] = {}
             style_eligible = 0
             style_analyzed = 0
             style_unanalyzed_diffs = 0
@@ -763,38 +850,65 @@ class Library:
             bae_unanalyzed_diffs = 0
             bae_todo_unanalyzed_sets = 0
             bae_todo_unanalyzed_diffs = 0
-            # When BPM/AR filter is active, measure BAE coverage over sets passing non-BAE base filters
-            cov_f = dict(f, bpm=[None, None], ar=[None, None], patterns=set()) if bae_filter_active else f
-            cov_sets = [s for s in self.sets.values() if self.matches_base(s, cov_f, mod_sr_map=mod_sr_map)] if bae_filter_active else base_matched
 
-            for s in base_matched:
-                osu_diffs = [d for d in self.base_matching_diffs(s, f, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map) if d.get("m") == 0]
-                if osu_diffs:
-                    style_eligible += 1
-                    if any(d.get("st") for d in osu_diffs):
-                        style_analyzed += 1
-                    style_unanalyzed_diffs += sum(1 for d in osu_diffs if not d.get("st") and d.get("id"))
+            sets_iter = self.sets.values()
+            for idx, s in enumerate(sets_iter):
+                if cancel_check is not None and (idx & 127) == 0 and cancel_check():
+                    return {"stale": True, "version": self.version}
+                if not self._set_meta_ok(s, f):
+                    continue
+                cand = self._candidate_diffs(s, f)
+                non_bae_diffs = [d for d in cand if self._diff_non_bae_ok(d, f, mod_sr_map=mod_sr_map)]
+                if not non_bae_diffs:
+                    continue
 
-            def _diff_has_bae(d: dict) -> bool:
-                bid = d.get("id")
-                if not bid:
-                    return False
-                if int(bid) in known_bae:
-                    return True
-                return isinstance(d.get("bf"), (list, tuple)) and len(d["bf"]) >= 3
-
-            for s in cov_sets:
-                osu_diffs_c = [d for d in self.base_matching_diffs(s, cov_f, mod_sr_map=mod_sr_map) if d.get("m") == 0]
-                if osu_diffs_c:
+                sid = s["id"]
+                osu_cov = [d for d in non_bae_diffs if d["m"] == 0]
+                if osu_cov:
                     bae_eligible += 1
-                    if any(_diff_has_bae(d) for d in osu_diffs_c):
+                    any_bae = False
+                    unan = 0
+                    for d in osu_cov:
+                        if _diff_has_bae(d):
+                            any_bae = True
+                        elif d.get("id"):
+                            unan += 1
+                    if any_bae:
                         bae_analyzed += 1
-                    unan = sum(1 for d in osu_diffs_c if d.get("id") and not _diff_has_bae(d))
                     bae_unanalyzed_diffs += unan
-                    is_downloadable = (s["id"] not in blocked) and not (f["skip_have"] and s["id"] in have)
-                    if is_downloadable and unan > 0:
+                    if unan > 0 and (sid not in blocked) and not (f["skip_have"] and sid in have):
                         bae_todo_unanalyzed_sets += 1
                         bae_todo_unanalyzed_diffs += unan
+
+                if has_bpm_ar:
+                    base_diffs = [d for d in non_bae_diffs if self._diff_bae_attrs_ok(d, f, bae_lookup=bae_lookup)]
+                    if not base_diffs:
+                        continue
+                else:
+                    base_diffs = non_bae_diffs
+
+                osu_base = [d for d in base_diffs if d["m"] == 0]
+                if osu_base:
+                    style_eligible += 1
+                    if any(d.get("st") for d in osu_base):
+                        style_analyzed += 1
+                    style_unanalyzed_diffs += sum(1 for d in osu_base if not d.get("st") and d.get("id"))
+
+                if has_style_or_pat:
+                    match_diffs = [
+                        d for d in base_diffs
+                        if self._diff_style_pat_ok(d, f, bae_lookup=bae_lookup, pat_mask=pat_mask)
+                    ]
+                    if not match_diffs:
+                        continue
+                else:
+                    match_diffs = base_diffs
+
+                matched.append(s)
+                matched_diffs_by_sid[sid] = match_diffs
+
+            if cancel_check is not None and cancel_check():
+                return {"stale": True, "version": self.version}
 
             have_list = [s for s in matched if s["id"] in have]
             have_n = len(have_list)
@@ -807,14 +921,16 @@ class Library:
                 exact += ex
 
             def md(s):
-                return self.matching_diffs(s, f, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map) or self._candidate_diffs(s, f)
+                return matched_diffs_by_sid.get(s["id"]) or self._candidate_diffs(s, f)
 
             keyf = self._sort_key_fn(sort, md, f=f, mod_sr_map=mod_sr_map)
             view = f["view"]
             pool = todo if view == "todo" else (have_list if view == "have" else matched)
             shown = sorted(pool, key=keyf)[offset:offset + limit]
+            if cancel_check is not None and cancel_check():
+                return {"stale": True, "version": self.version}
             sr_key, _ = sr_mods_key(f["mods"])
-            shown_vis = [self.matching_diffs(s, f, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map) for s in shown]
+            shown_vis = [matched_diffs_by_sid[s["id"]] for s in shown]
             effective_sr_map = mod_sr_map if mod_sr_map is not None else {}
             if mod_sr_map is None and sr_key != "NM" and resolve_mod_sr is not None:
                 shown_bids = [int(d["id"]) for vis in shown_vis for d in vis if d.get("id")]
@@ -872,7 +988,7 @@ class Library:
             }
 
     # ---------- style scanning & background analysis
-    def start_local_style_scan(self, pp, songs_dir: str | None):
+    def start_local_style_scan(self, pp, songs_dir: str | None, yield_fn=None):
         """Scan local Songs/ and osu_cache/ in background to populate styles without network requests."""
         with self.lock:
             todo = []
@@ -904,6 +1020,8 @@ class Library:
             for sid, bid, ver in todo:
                 if stop.is_set():
                     break
+                if yield_fn is not None:
+                    yield_fn()
                 raw = pp.get_osu_bytes(sid, bid, ver, None, fetch_remote=False)
                 if raw is None and sid in set_dirs_by_id:
                     raw = pp.find_in_set_dirs(set_dirs_by_id[sid], bid, ver)
