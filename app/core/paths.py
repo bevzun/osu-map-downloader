@@ -1,0 +1,70 @@
+"""Filesystem locations: bundled resources, per-user data dir, osu! Songs folder."""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+APP_NAME = "OsuMapDownloader"
+APP_TITLE = "osu! Map Downloader"
+APP_VERSION = "0.1.0"
+APP_AUTHOR = "bevzun"
+APP_REPO_URL = "https://github.com/bevzun/osu-map-downloader"
+APP_COPYRIGHT = "Copyright (c) 2026 bevzun. All rights reserved."
+
+
+def is_compiled() -> bool:
+    """True when running from a frozen PyInstaller or compiled Nuitka executable."""
+    return bool(getattr(sys, "frozen", False)) or ("__compiled__" in globals())
+
+
+def resource_dir() -> Path:
+    """Folder with bundled files (web UI, default list). Works in dev, PyInstaller, and Nuitka."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass)
+    return Path(__file__).resolve().parent.parent
+
+
+def data_dir() -> Path:
+    """Per-user writable folder: settings, caches, download state."""
+    base = os.environ.get("APPDATA") or str(Path.home())
+    p = Path(base) / APP_NAME
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _osu_dir_from_registry() -> Path | None:
+    try:
+        import winreg
+    except ImportError:
+        return None
+    for key in (r"osu!\shell\open\command", r"osu\shell\open\command"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, key) as k:
+                cmd, _ = winreg.QueryValueEx(k, "")
+        except OSError:
+            continue
+        exe = cmd.split('"')[1] if cmd.startswith('"') else cmd.split(" ")[0]
+        d = Path(exe).parent
+        if (d / "Songs").is_dir():
+            return d
+    return None
+
+
+def detect_songs_dir() -> Path | None:
+    """Best guess for the osu! (stable) Songs folder, or None if osu! is not found."""
+    candidates: list[Path] = []
+    reg = _osu_dir_from_registry()
+    if reg:
+        candidates.append(reg / "Songs")
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(Path(local) / "osu!" / "Songs")
+    for drive in "CDEFG":
+        candidates.append(Path(f"{drive}:/osu!/Songs"))
+        candidates.append(Path(f"{drive}:/Games/osu!/Songs"))
+    for c in candidates:
+        if c.is_dir():
+            return c
+    return None

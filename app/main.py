@@ -1,0 +1,384 @@
+"""osu! Map Downloader: desktop entry point (pywebview window + Python API for the web UI)."""
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+import traceback
+import webbrowser
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import webview  # noqa: E402
+
+from core.downloader import Downloader, DownloadState  # noqa: E402
+from core.library import Library, MetaCache, read_json_gz, write_json_gz  # noqa: E402
+from core.osu_api import ApiError, OsuApi  # noqa: E402
+from core.paths import APP_AUTHOR, APP_COPYRIGHT, APP_REPO_URL, APP_TITLE, APP_VERSION, data_dir, detect_songs_dir, is_compiled, resource_dir  # noqa: E402
+from core.pp_calc import PPCalculator  # noqa: E402
+from core.settings import Settings  # noqa: E402
+from core.songs import scan_have  # noqa: E402
+
+PLAYER_CACHE_HOURS = 24
+
+
+def _trim_entry(e: dict) -> dict:
+    b, s = e.get("beatmap") or {}, e.get("beatmapset") or {}
+    return {
+        "count": e.get("count", 0),
+        "beatmap": {k: b.get(k) for k in ("id", "beatmapset_id", "version", "mode", "difficulty_rating", "total_length", "status")},
+        "beatmapset": {k: s.get(k) for k in ("id", "artist", "title", "creator", "status", "video")},
+    }
+
+
+class Api:
+    """Every public method is callable from JavaScript as window.pywebview.api.<name>(...)."""
+
+    def __init__(self):
+        self._window = None
+        self._settings = Settings()
+        self._cache = MetaCache()
+        self._lib = Library(self._cache)
+        self._state = DownloadState()
+        self._dl = Downloader(self._state)
+        self._pp = PPCalculator()
+        self._have: set[int] = set()
+        self._failed_import: set[int] = set()
+        self._load = {"busy": False, "stage": "", "n": 0, "error": "", "detail": ""}
+        self._load_stop = threading.Event()
+        self._size_stop = threading.Event()
+        self._size_thread: threading.Thread | None = None
+        self._style_stop = threading.Event()
+        self._style_thread: threading.Thread | None = None
+        self._api_obj = None
+        self._refresh_api()
+        if not self._settings.get("songs_dir"):
+            d = detect_songs_dir()
+            if d:
+                self._settings.set(songs_dir=str(d))
+        self.rescan_songs()
+        try:
+            self._lib.load_default()
+            self._start_local_style_scan()
+        except Exception:
+            traceback.print_exc()
+
+    # ---------------------------------------------------------- helpers
+    def _refresh_api(self):
+        if self._settings.has_credentials():
+            self._api_obj = OsuApi(self._settings.get("client_id"), self._settings.client_secret)
+        else:
+            self._api_obj = None
+        self._lib.api = self._api_obj
+
+    def _blocked(self) -> set[int]:
+        return self._state.skipped() | self._failed_import
+
+    def _songs_dir(self) -> str:
+        return self._settings.get("songs_dir") or ""
+
+    def _start_local_style_scan(self):
+        self._lib.start_local_style_scan(self._pp, self._songs_dir())
+
+    # ---------------------------------------------------------- init / settings
+    def init(self):
+        d = self._songs_dir()
+        return {
+            "version": APP_VERSION,
+            "author": APP_AUTHOR,
+            "repo_url": APP_REPO_URL,
+            "copyright": APP_COPYRIGHT,
+            "lang": self._settings.get("lang", "uk"),
+            "has_key": self._api_obj is not None,
+            "client_id": self._settings.get("client_id", ""),
+            "songs_dir": d,
+            "songs_ok": bool(d) and Path(d).is_dir(),
+            "last_player": self._settings.get("last_player", ""),
+            "filters": self._settings.get("filters"),
+            "source": self._lib.source,
+            "total_sets": len(self._lib.sets),
+            "player_style": self._lib.player_style(),
+        }
+
+    def set_lang(self, lang):
+        self._settings.set(lang=lang)
+
+    def save_filters(self, filters):
+        self._settings.set(filters=filters)
+
+    def save_key(self, client_id, secret):
+        client_id, secret = str(client_id or "").strip(), str(secret or "").strip()
+        if not client_id.isdigit() or len(secret) < 10:
+            return {"ok": False, "error": "format"}
+        try:
+            OsuApi(client_id, secret).check()
+        except ApiError as e:
+            return {"ok": False, "error": e.code}
+        self._settings.set_credentials(client_id, secret)
+        self._refresh_api()
+        return {"ok": True}
+
+    def clear_key(self):
+        self._settings.set(client_id="", client_secret_enc="")
+        self._refresh_api()
+        return True
+
+    def choose_folder(self):
+        res = self._window.create_file_dialog(webview.FileDialog.FOLDER, directory=self._songs_dir() or "")
+        if res:
+            path = res[0] if isinstance(res, (list, tuple)) else res
+            self._settings.set(songs_dir=str(path))
+            self.rescan_songs()
+            self._start_local_style_scan()
+        return self.init()
+
+    def detect_folder(self):
+        d = detect_songs_dir()
+        if d:
+            self._settings.set(songs_dir=str(d))
+            self.rescan_songs()
+            self._start_local_style_scan()
+        return self.init()
+
+    def rescan_songs(self):
+        self._have, self._failed_import = scan_have(self._songs_dir())
+        return len(self._have)
+
+    def open_url(self, url):
+        if str(url).startswith(("https://osu.ppy.sh/", "https://osu.direct/", "https://github.com/", "https://www.youtube.com/")):
+            webbrowser.open(url)
+
+    def open_folder(self):
+        d = self._songs_dir()
+        if d and Path(d).is_dir():
+            os.startfile(d)
+
+    def reset_skipped(self):
+        self._state.reset()
+        return True
+
+    # ---------------------------------------------------------- sources
+    def load_default(self):
+        self._load_stop.set()
+        self.stop_sizes()
+        self.stop_styles()
+        self._lib.load_default()
+        self._start_local_style_scan()
+        return self._lib.source
+
+    def load_player(self, name, force=False):
+        name = str(name or "").strip()
+        if not name:
+            return {"ok": False, "error": "empty"}
+        if self._api_obj is None:
+            return {"ok": False, "error": "no_key"}
+        if self._load["busy"]:
+            return {"ok": False, "error": "busy"}
+        self.stop_sizes()
+        self.stop_styles()
+        self._load_stop = threading.Event()
+        self._load = {"busy": True, "stage": "user", "n": 0, "error": "", "detail": ""}
+        threading.Thread(target=self._load_player, args=(name, force, self._load_stop), daemon=True).start()
+        return {"ok": True}
+
+    def _load_player(self, name: str, force: bool, stop: threading.Event):
+        api = self._api_obj
+        try:
+            user = api.user(name)
+            if stop.is_set():
+                raise ApiError("cancelled")
+            uid = user["id"]
+            cache_path = data_dir() / "players" / f"{uid}.json.gz"
+            entries = None
+            if not force and cache_path.exists():
+                js = read_json_gz(cache_path)
+                if time.time() - js.get("time", 0) < PLAYER_CACHE_HOURS * 3600:
+                    entries = js["entries"]
+            if entries is None:
+                self._load["stage"] = "most_played"
+                entries = [_trim_entry(e) for e in api.most_played(uid, on_page=lambda n: self._load.update(n=n), stop=stop)]
+                cache_path.parent.mkdir(exist_ok=True)
+                write_json_gz(cache_path, {"time": time.time(), "user": {k: user.get(k) for k in ("id", "username", "avatar_url")}, "entries": entries})
+            if stop.is_set():
+                raise ApiError("cancelled")
+            self._lib.load_player(user, entries)
+            self._start_local_style_scan()
+            self._settings.set(last_player=user.get("username", name))
+            self._load = {"busy": False, "stage": "done", "n": len(entries), "error": "", "detail": ""}
+        except ApiError as e:
+            if e.code == "cancelled":
+                self._load = {"busy": False, "stage": "", "n": 0, "error": "", "detail": ""}
+            else:
+                self._load = {"busy": False, "stage": "error", "n": 0, "error": e.code, "detail": str(e)}
+        except Exception as e:
+            traceback.print_exc()
+            self._load = {"busy": False, "stage": "error", "n": 0, "error": "unknown", "detail": str(e)}
+
+    # ---------------------------------------------------------- data
+    def query(self, filters, sort="plays", offset=0, limit=60):
+        return self._lib.query(filters, self._have, self._blocked() - self._have, sort, int(offset), int(limit))
+
+    def set_details(self, set_id, mods=None, filters=None, show_all=False):
+        try:
+            sid = int(set_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "invalid_id"}
+        with self._lib.lock:
+            s = self._lib.sets.get(sid)
+            if s is None:
+                return {"ok": False, "error": "not_found"}
+            snap = {
+                "id": s["id"],
+                "status": s.get("status", "graveyard"),
+                "diffs": [dict(d) for d in s.get("diffs") or []],
+            }
+        total_diffs = len(snap["diffs"])
+        diff_ok_fn = None
+        if filters is not None:
+            parsed = self._lib.parse_filters(filters)
+            cand = self._lib._candidate_diffs(snap, parsed)
+            cand_ids = {d.get("id") for d in cand}
+            diff_ok_fn = lambda d: (d.get("id") in cand_ids) and self._lib._diff_ok(d, parsed)
+            if not show_all:
+                filtered = self._lib.matching_diffs(snap, parsed)
+                if filtered:
+                    snap["diffs"] = filtered
+        norm_mods, diffs = self._pp.calculate_set(snap, mods or [], songs_dir=self._songs_dir(), diff_ok_fn=diff_ok_fn)
+        if not norm_mods:
+            saved_any = False
+            for d in diffs:
+                st = d.get("style")
+                if d.get("id") and isinstance(st, dict):
+                    self._lib.put_style(int(d["id"]), [st["aim"], st["stream"], st["tech"]], save=False)
+                    saved_any = True
+            if saved_any:
+                self._lib.style_cache.save()
+        return {
+            "ok": True,
+            "id": snap["id"],
+            "status": snap["status"],
+            "mods": norm_mods,
+            "diffs": diffs,
+            "total_diffs": total_diffs,
+            "show_all": bool(show_all),
+        }
+
+    def status(self):
+        return {
+            "version": self._lib.version,
+            "source": self._lib.source,
+            "load": self._load,
+            "enrich": {"done": self._lib.enrich_done, "total": self._lib.enrich_total},
+            "sizes": {"done": self._lib.size_done, "total": self._lib.size_total,
+                      "running": bool(self._size_thread and self._size_thread.is_alive())},
+            "styles": {"done": self._lib.style_done, "total": self._lib.style_total,
+                       "running": bool(self._style_thread and self._style_thread.is_alive())},
+            "player_style": self._lib.player_style(),
+            "download": self._dl.progress(),
+        }
+
+    def analyze_styles(self, filters, sort="plays"):
+        self.stop_styles()
+        todo = self._lib.collect_style_todo(filters, sort)
+        if not todo:
+            self._lib.style_total = 0
+            self._lib.style_done = 0
+            return 0
+        self._style_stop = threading.Event()
+        self._style_thread = threading.Thread(
+            target=self._lib.analyze_styles_items,
+            args=(todo, self._pp, self._songs_dir(), self._style_stop),
+            daemon=True,
+        )
+        self._style_thread.start()
+        return len(todo)
+
+    def stop_styles(self):
+        self._style_stop.set()
+
+    def refine_sizes(self, filters):
+        self.stop_sizes()
+        items, _, f = self._lib.select(filters, self._have, self._blocked() - self._have)
+        ids = [i["id"] for i in items]
+        self._size_stop = threading.Event()
+        self._size_thread = threading.Thread(target=self._lib.refine_sizes, args=(ids, f["video"], self._size_stop), daemon=True)
+        self._size_thread.start()
+        return len(ids)
+
+    def stop_sizes(self):
+        self._size_stop.set()
+
+    # ---------------------------------------------------------- download
+    def start_download(self, filters):
+        d = self._songs_dir()
+        if not d:
+            return {"ok": False, "error": "no_folder"}
+        self.stop_sizes()
+        self.stop_styles()
+        self.rescan_songs()
+        items, total, f = self._lib.select(filters, self._have, self._blocked() - self._have)
+        if not items:
+            return {"ok": False, "error": "nothing"}
+
+        def on_ok(sid: int):
+            self._have.add(sid)
+            with self._lib.lock:
+                self._lib.version += 1
+
+        ok = self._dl.start(items, d, f["video"], total, on_ok=on_ok)
+        return {"ok": ok, "count": len(items)}
+
+    def pause(self):
+        self._dl.pause()
+
+    def resume(self):
+        self._dl.resume()
+
+    def cancel(self):
+        self._dl.cancel()
+
+    def clear_download(self):
+        self._dl.clear_finished()
+
+
+def _load_embedded_web() -> str | None:
+    try:
+        from core._embedded_web import get_html
+        return get_html()
+    except ImportError:
+        return None
+
+
+def main():
+    api = Api()
+    embedded_html = _load_embedded_web()
+    if embedded_html is not None:
+        window = webview.create_window(APP_TITLE, html=embedded_html, js_api=api, width=1280, height=820,
+                                       min_size=(980, 640), background_color="#16131c")
+    else:
+        web = resource_dir() / "web" / "index.html"
+        window = webview.create_window(APP_TITLE, str(web), js_api=api, width=1280, height=820,
+                                       min_size=(980, 640), background_color="#16131c")
+    api._window = window
+
+    def on_closing():
+        api._load_stop.set()
+        api.stop_sizes()
+        api.stop_styles()
+        api._dl.cancel()
+        api._lib.stop_background()
+        if api._style_thread and api._style_thread.is_alive():
+            api._style_thread.join(timeout=3)
+        api._cache.save()
+        api._lib.style_cache.save()
+
+    window.events.closing += on_closing
+    debug = (not is_compiled()) and ("--debug" in sys.argv)
+    webview.start(debug=debug, private_mode=False, storage_path=str(data_dir() / "webview"))
+
+
+if __name__ == "__main__":
+    main()

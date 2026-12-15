@@ -1,0 +1,257 @@
+"""Background downloader: tries several mirrors, respects rate limits, supports pause/resume/cancel."""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import requests
+
+from .net import MIRRORS, filename_from_headers, limiter_for, retry_after, session
+from .paths import data_dir
+
+MAX_FAILS = 3  # after this many failed runs a set is skipped (can be reset in the UI)
+
+
+class DownloadState:
+    """Remembers sets that are missing on every mirror or keep failing, across app restarts."""
+
+    def __init__(self):
+        self.path = data_dir() / "download_state.json"
+        self._lock = threading.Lock()
+        self.unavailable: set[int] = set()
+        self.fails: dict[int, int] = {}
+        try:
+            js = json.loads(self.path.read_text("utf-8"))
+            self.unavailable = set(js.get("unavailable", []))
+            self.fails = {int(k): v for k, v in js.get("fails", {}).items()}
+        except Exception:
+            pass
+
+    def save(self):
+        with self._lock:
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"unavailable": sorted(self.unavailable),
+                                       "fails": {str(k): v for k, v in self.fails.items()}}), "utf-8")
+            tmp.replace(self.path)
+
+    def skipped(self) -> set[int]:
+        return self.unavailable | {k for k, v in self.fails.items() if v >= MAX_FAILS}
+
+    def reset(self):
+        self.unavailable.clear()
+        self.fails.clear()
+        self.save()
+
+
+class Downloader:
+    def __init__(self, state: DownloadState):
+        self.state = state
+        self.thread: threading.Thread | None = None
+        self.stop = threading.Event()
+        self.unpaused = threading.Event()
+        self.unpaused.set()
+        self.lock = threading.Lock()
+        self.on_ok = None
+        self._reset_progress()
+
+    def _reset_progress(self):
+        self.p = {
+            "running": False, "paused": False, "finished": False, "cancelled": False,
+            "total": 0, "index": 0, "ok": 0, "failed": 0, "missing": 0, "skipped": 0,
+            "bytes_total": 0, "bytes_done": 0,
+            "current": None,  # {id, title, mirror, got, size}
+            "wait_until": 0, "wait_reason": "",
+            "speed": 0.0, "log": deque(maxlen=200), "started": 0,
+        }
+        self._speed_samples: deque = deque(maxlen=50)
+
+    # ---------- public API
+    def start(self, items: list[dict], folder: str, video: bool, est_bytes: int, on_ok=None):
+        if self.thread and self.thread.is_alive():
+            return False
+        self.on_ok = on_ok
+        self._reset_progress()
+        self.stop.clear()
+        self.unpaused.set()
+        self.p.update(running=True, total=len(items), bytes_total=est_bytes, started=time.time())
+        self.thread = threading.Thread(target=self._run, args=(items, Path(folder), video), daemon=True)
+        self.thread.start()
+        return True
+
+    def pause(self):
+        self.unpaused.clear()
+        self.p["paused"] = True
+
+    def resume(self):
+        self.unpaused.set()
+        self.p["paused"] = False
+
+    def cancel(self):
+        self.stop.set()
+        self.unpaused.set()
+
+    def clear_finished(self):
+        with self.lock:
+            if not self.p["running"]:
+                self.p["finished"] = False
+
+    def progress(self) -> dict:
+        with self.lock:
+            p = dict(self.p)
+            p["log"] = list(self.p["log"])[-60:]
+            p["current"] = dict(self.p["current"]) if self.p["current"] else None
+        p["wait_left"] = max(0, int(p["wait_until"] - time.time()))
+        if p["paused"] or p["wait_left"] > 0:
+            p["speed"] = 0.0
+        return p
+
+    # ---------- internals
+    def _log(self, kind: str, sid: int, title: str, extra: str = ""):
+        with self.lock:
+            self.p["log"].append({"t": time.strftime("%H:%M:%S"), "k": kind, "id": sid, "title": title, "x": extra})
+
+    def _wait(self, seconds: float, reason: str) -> bool:
+        """Interruptible sleep shown in the UI. Returns False if cancelled."""
+        self.p["wait_until"], self.p["wait_reason"] = time.time() + seconds, reason
+        ok = not self.stop.wait(seconds)
+        self.p["wait_until"], self.p["wait_reason"] = 0, ""
+        return ok
+
+    def _pause_point(self) -> bool:
+        while not self.unpaused.wait(0.5):
+            if self.stop.is_set():
+                return False
+        return not self.stop.is_set()
+
+    def _run(self, items: list[dict], folder: Path, video: bool):
+        folder.mkdir(parents=True, exist_ok=True)
+        cool: dict[str, float] = {}
+        try:
+            for i, it in enumerate(items):
+                if not self._pause_point():
+                    break
+                self.p["index"] = i + 1
+                sid, title = it["id"], it.get("title", "")
+                result = self._download_one(sid, title, folder, video, cool)
+                if result == "cancelled":
+                    break
+                if result == "ok":
+                    self.state.fails.pop(sid, None)
+                    if self.on_ok:
+                        self.on_ok(sid)
+                elif result == "missing":
+                    self.state.unavailable.add(sid)
+                    self.p["missing"] += 1
+                    self._log("miss", sid, title)
+                else:
+                    self.state.fails[sid] = self.state.fails.get(sid, 0) + 1
+                    self.p["failed"] += 1
+                    self._log("fail", sid, title, result)
+                self.state.save()
+        finally:
+            self.p["current"] = None
+            self.p["running"] = False
+            self.p["finished"] = True
+            self.p["cancelled"] = self.stop.is_set()
+
+    def _download_one(self, sid: int, title: str, folder: Path, video: bool, cool: dict) -> str:
+        part = folder / f"{sid}.osz.part"
+        while True:
+            all_404, primary_limited, last = True, False, ""
+            for name, url_v, url_nv in MIRRORS:
+                if self.stop.is_set():
+                    return "cancelled"
+                if time.time() < cool.get(name, 0):
+                    all_404 = False
+                    primary_limited |= name == MIRRORS[0][0]
+                    continue
+                url = (url_v if video else url_nv).format(id=sid)
+                lim = limiter_for(url)
+                if lim and not lim.wait(self.stop):
+                    return "cancelled"
+                with self.lock:
+                    self.p["current"] = {"id": sid, "title": title, "mirror": name, "got": 0, "size": 0}
+                status, info = self._fetch(url, part, sid)
+                if status == "ok":
+                    dest = folder / info
+                    try:
+                        if dest.exists():
+                            dest.unlink()
+                        part.replace(dest)
+                    except OSError as e:
+                        return f"file error: {e}"
+                    n = dest.stat().st_size
+                    self.p["ok"] += 1
+                    self.p["bytes_done"] += n
+                    self._log("ok", sid, title, f"{name} · {n / 1048576:.1f} MB")
+                    return "ok"
+                if status == "cancelled":
+                    return "cancelled"
+                if status == "429":
+                    all_404 = False
+                    cool[name] = time.time() + info
+                    if lim:
+                        lim.block_for(info)
+                    primary_limited |= name == MIRRORS[0][0]
+                elif status != "404":
+                    all_404 = False
+                    last = f"{name}: {status}"
+            if all_404:
+                return "missing"
+            if primary_limited:
+                wait = max(30, cool.get(MIRRORS[0][0], 0) - time.time() + 3)
+                if not self._wait(wait, "rate_limit"):
+                    return "cancelled"
+                cool.clear()
+                continue
+            return last or "error"
+
+    def _fetch(self, url: str, part: Path, sid: int):
+        try:
+            with session().get(url, stream=True, timeout=(15, 60), allow_redirects=True) as r:
+                if r.status_code == 429:
+                    return "429", retry_after(r, 60)
+                if r.status_code == 404:
+                    return "404", None
+                if r.status_code != 200:
+                    return f"HTTP {r.status_code}", None
+                total = int(r.headers.get("Content-Length") or 0)
+                with self.lock:
+                    if self.p["current"]:
+                        self.p["current"]["size"] = total
+                got = 0
+                first = b""
+                with open(part, "wb") as f:
+                    for chunk in r.iter_content(64 * 1024):
+                        if self.stop.is_set():
+                            raise InterruptedError
+                        if not self.unpaused.is_set():
+                            if not self._pause_point():
+                                raise InterruptedError
+                        if not chunk:
+                            continue
+                        if not first:
+                            first = chunk[:2]
+                        f.write(chunk)
+                        got += len(chunk)
+                        now = time.time()
+                        self._speed_samples.append((now, len(chunk)))
+                        with self.lock:
+                            if self.p["current"]:
+                                self.p["current"]["got"] = got
+                            span = now - self._speed_samples[0][0]
+                            if span > 0.5:
+                                self.p["speed"] = sum(n for _, n in self._speed_samples) / span
+                if got < 1000 or first != b"PK":
+                    part.unlink(missing_ok=True)
+                    return "not an .osz", None
+                return "ok", filename_from_headers(r, sid)
+        except InterruptedError:
+            part.unlink(missing_ok=True)
+            return "cancelled", None
+        except (requests.RequestException, OSError) as e:
+            part.unlink(missing_ok=True)
+            return f"network: {type(e).__name__}", None

@@ -1,0 +1,28 @@
+# Virtual environments & Python caches
+.venv/
+__pycache__/
+*.py[cod]
+*.pyd
+*.egg-info/
+.pytest_cache/
+
+# Build & release artifacts
+build/
+dist/
+*.spec
+app/core/_embedded_web.py
+
+# Local tool caches & temporary data
+tools/.cache/
+
+# Local secrets, personal keys & dumps (NEVER commit)
+ключ.txt
+доповнення.txt
+.env
+.env.*
+*.log
+*.csv
+
+# OS junk
+.DS_Store
+Thumbs.db

@@ -1,0 +1,9 @@
+pywebview>=6.0
+requests>=2.31
+rosu-pp-py>=4.0
+
+# Optional build tools (used by tools/build_exe.py & tools/build_web_bundle.py):
+# nuitka>=2.0
+# zstandard>=0.22
+# rjsmin>=1.2
+# rcssmin>=1.1

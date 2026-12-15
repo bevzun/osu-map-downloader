@@ -1,0 +1,1036 @@
+"""Unit tests for osu! Map Downloader core modules and main.Api."""
+from __future__ import annotations
+
+import json
+import math
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+APP_DIR = Path(__file__).resolve().parent.parent / "app"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+import main  # noqa: E402
+from core import downloader, library, net, osu_api, pp_calc, songs, style_calc  # noqa: E402
+
+
+def _f(**kw) -> dict:
+    base = {"sr": [0, 10], "len": [0, 600]}
+    base.update(kw)
+    return base
+
+
+def _make_diff(bid: int, sr: float, length: int, mode: int = 0, version: str = "Normal", plays: int = 0, st: list[int] | None = None) -> dict:
+    d = {"id": bid, "v": version, "m": mode, "sr": sr, "len": length, "p": plays}
+    if st is not None:
+        d["st"] = list(st)
+    return d
+
+
+def _make_set(
+    sid: int,
+    artist: str = "Artist",
+    title: str = "Title",
+    creator: str = "Mapper",
+    status: str = "ranked",
+    video: bool = False,
+    plays: int = 10,
+    diffs: list[dict] | None = None,
+    full: bool = True,
+    size: int | None = None,
+    size_nv: int | None = None,
+) -> dict:
+    s = {
+        "id": sid,
+        "artist": artist,
+        "title": title,
+        "creator": creator,
+        "status": status,
+        "video": video,
+        "plays": plays,
+        "diffs": diffs if diffs is not None else [_make_diff(sid * 10 + 1, 4.5, 150)],
+        "full": full,
+    }
+    if size is not None:
+        s["size"] = size
+    if size_nv is not None:
+        s["size_nv"] = size_nv
+    return s
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int = 200, headers: dict | None = None, chunks: list[bytes] | None = None, on_iter=None):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self._chunks = chunks or []
+        self._on_iter = on_iter
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def iter_content(self, chunk_size: int = 65536):
+        for idx, chunk in enumerate(self._chunks):
+            if self._on_iter is not None:
+                self._on_iter(idx, chunk)
+            yield chunk
+
+
+class TestScanHave(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.songs_dir = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_scan_have_variants_and_failed(self):
+        # 1. Numeric folder
+        (self.songs_dir / "12345 Artist - Title").mkdir()
+
+        # 2. .osz file
+        (self.songs_dir / "67890 Map.osz").write_bytes(b"PK\x03\x04")
+
+        # 3. n-prefixed .osz file
+        (self.songs_dir / "n11111 Map.osz").write_bytes(b"PK\x03\x04")
+
+        # 4. Failed/ folder
+        failed_dir = self.songs_dir / "Failed"
+        failed_dir.mkdir()
+        (failed_dir / "22222 Bad.osz").write_bytes(b"bad")
+
+        # 5. Non-numeric folder containing .osu with BeatmapSetID in header
+        custom_dir = self.songs_dir / "Artist - Title"
+        custom_dir.mkdir()
+        (custom_dir / "chart.osu").write_text(
+            "osu file format v14\n\n[Metadata]\nTitle:Title\nBeatmapSetID: 33333\n",
+            encoding="utf-8",
+        )
+
+        # Unrelated file with numeric prefix should not be counted as .osz
+        (self.songs_dir / "99999 notes.txt").write_text("ignore", encoding="utf-8")
+
+        have, failed = songs.scan_have(self.songs_dir)
+
+        self.assertEqual(have, {12345, 67890, 11111, 33333})
+        self.assertEqual(failed, {22222})
+        self.assertNotIn(22222, have)
+
+    def test_scan_have_empty_or_missing(self):
+        self.assertEqual(songs.scan_have(None), (set(), set()))
+        self.assertEqual(songs.scan_have(self.songs_dir / "does_not_exist"), (set(), set()))
+
+
+class TestMetaCacheAndLibrary(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.data_path = Path(self._tmp.name)
+        self._patch_data = mock.patch.object(library, "data_dir", return_value=self.data_path)
+        self._patch_data.start()
+        self.addCleanup(self._patch_data.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+        self.cache = library.MetaCache()
+        self.lib = library.Library(self.cache)
+        self.addCleanup(self.lib.stop_background)
+
+    def _load_sets(self, sets: list[dict]):
+        self.lib._set_data({s["id"]: s for s in sets}, {"kind": "test", "name": "test"})
+
+    def test_filtering_modes_sr_len_status_plays_search_skip_and_blocked(self):
+        sets = [
+            _make_set(100, artist="Camellia", title="Exit This Earth", creator="Atomosphere", status="ranked", plays=50,
+                      diffs=[_make_diff(1, 5.2, 240, mode=0)]),
+            _make_set(200, artist="xi", title="FREEDOM DiVE", creator="Nakagawa", status="approved", plays=80,
+                      diffs=[_make_diff(2, 11.4, 700, mode=0)]),
+            _make_set(300, artist="Mili", title="world.execute(me)", creator="Exa", status="wip", plays=20,
+                      diffs=[_make_diff(3, 3.5, 180, mode=1)]),
+            _make_set(400, artist="S3RL", title="Bass Slut", creator="Mapper4", status="graveyard", plays=5,
+                      diffs=[_make_diff(4, 2.5, 120, mode=3)]),
+        ]
+        self._load_sets(sets)
+
+        # Mode filter (taiko only)
+        res = self.lib.query(_f(modes=[1]), have=set())
+        self.assertEqual([i["id"] for i in res["items"]], [300])
+
+        # Star range including open-ended 10+
+        res = self.lib.query(_f(sr=[10, 10]), have=set())
+        self.assertEqual([i["id"] for i in res["items"]], [200])
+
+        # Length range including open-ended 600+
+        res = self.lib.query(_f(len=[600, 600]), have=set())
+        self.assertEqual([i["id"] for i in res["items"]], [200])
+
+        # Status groups: approved -> ranked, wip -> pending
+        res_ranked = self.lib.query(_f(statuses=["ranked"]), have=set())
+        self.assertEqual({i["id"] for i in res_ranked["items"]}, {100, 200})
+
+        res_pending = self.lib.query(_f(statuses=["pending"]), have=set())
+        self.assertEqual({i["id"] for i in res_pending["items"]}, {300})
+
+        # min_plays
+        res_plays = self.lib.query(_f(min_plays=50), have=set())
+        self.assertEqual({i["id"] for i in res_plays["items"]}, {100, 200})
+
+        # Multi-word search across artist / title / creator / id
+        res_search = self.lib.query(_f(search="camellia atomosphere 100"), have=set())
+        self.assertEqual([i["id"] for i in res_search["items"]], [100])
+
+        # skip_have & blocked vs have separation
+        res_skip = self.lib.query(_f(skip_have=True), have={100}, blocked={200})
+        self.assertEqual(res_skip["matched"], 4)
+        self.assertEqual(res_skip["have"], 1)
+        self.assertEqual(res_skip["blocked"], 1)
+        self.assertEqual(res_skip["count"], 2)  # 300 and 400 only
+
+        # When skip_have=False, have items are included in todo count, while blocked remain excluded
+        res_noskip = self.lib.query(_f(skip_have=False), have={100}, blocked={200})
+        self.assertEqual(res_noskip["count"], 3)  # 100, 300, 400
+
+        # If a set is in both have and blocked, it counts as have (not blocked)
+        res_overlap = self.lib.query(_f(skip_have=True), have={100}, blocked={100, 200})
+        self.assertEqual(res_overlap["have"], 1)
+        self.assertEqual(res_overlap["blocked"], 1)
+        items_by_id = {i["id"]: i for i in res_overlap["items"]}
+        self.assertTrue(items_by_id[100]["have"])
+        self.assertTrue(items_by_id[100]["blocked"])
+        self.assertFalse(items_by_id[200]["have"])
+        self.assertTrue(items_by_id[200]["blocked"])
+
+        # Omitted sr/len in parse_filters({}) should not crash
+        res_empty = self.lib.query({}, have=set())
+        self.assertEqual(res_empty["matched"], 4)
+
+    def test_played_only_filtering_and_visible_diffs(self):
+        # Set A (like quaver): unplayed easy (p=0), played insane (p=12), played extra (p=100)
+        set_a = _make_set(1, title="Quaver", diffs=[
+            _make_diff(11, 2.0, 60, plays=0, version="Easy"),
+            _make_diff(12, 4.5, 60, plays=12, version="Insane"),
+            _make_diff(13, 6.0, 60, plays=100, version="Extra"),
+        ])
+        # Set B (like Black Rover): unplayed normal (p=0), played extreme (p=50)
+        set_b = _make_set(2, title="BlackRover", diffs=[
+            _make_diff(21, 3.0, 88, plays=0, version="Normal"),
+            _make_diff(22, 6.0, 88, plays=50, version="Extreme"),
+        ])
+        # Set C (default list style: all diffs have p=0)
+        set_c = _make_set(3, title="DefaultList", diffs=[
+            _make_diff(31, 3.5, 90, plays=0, version="Hard"),
+            _make_diff(32, 6.5, 90, plays=0, version="Extra"),
+        ])
+        self._load_sets([set_a, set_b, set_c])
+
+        # With sr=[0, 5.0] and played_only=True: Set A returns ONLY the played 4.5* diff; Set B does NOT match; Set C matches with 3.5*
+        res_on = self.lib.query(_f(sr=[0, 5.0], played_only=True), have=set())
+        by_id_on = {it["id"]: it for it in res_on["items"]}
+        self.assertEqual(set(by_id_on.keys()), {1, 3})
+        self.assertEqual(by_id_on[1]["total_diffs"], 3)
+        self.assertEqual([d["id"] for d in by_id_on[1]["diffs"]], [12])
+        self.assertEqual(by_id_on[3]["total_diffs"], 2)
+        self.assertEqual([d["id"] for d in by_id_on[3]["diffs"]], [31])
+
+        # With played_only=False: Set B also matches and returns its 3.0* diff
+        res_off = self.lib.query(_f(sr=[0, 5.0], played_only=False), have=set())
+        by_id_off = {it["id"]: it for it in res_off["items"]}
+        self.assertEqual(set(by_id_off.keys()), {1, 2, 3})
+        self.assertEqual([d["id"] for d in by_id_off[1]["diffs"]], [11, 12])
+        self.assertEqual([d["id"] for d in by_id_off[2]["diffs"]], [21])
+
+    def test_sorting_uses_matching_diffs(self):
+        # Set 1 has an extreme low and extreme high diff that get filtered out depending on sr/len filter
+        s1 = _make_set(1, diffs=[_make_diff(11, 1.0, 50), _make_diff(12, 8.0, 400)])
+        s2 = _make_set(2, diffs=[_make_diff(21, 3.0, 150), _make_diff(22, 4.0, 180)])
+        self._load_sets([s1, s2])
+
+        # stars_asc with sr [2, 10]: matching diffs for s1=[8.0], s2=[3.0, 4.0] -> s2 (3.0) < s1 (8.0)
+        res_asc = self.lib.query(_f(sr=[2, 10]), have=set(), sort="stars_asc")
+        self.assertEqual([i["id"] for i in res_asc["items"]], [2, 1])
+
+        # stars_desc with sr [0, 5]: matching diffs for s1=[1.0], s2=[3.0, 4.0] -> s2 (4.0) > s1 (1.0)
+        res_desc = self.lib.query(_f(sr=[0, 5]), have=set(), sort="stars_desc")
+        self.assertEqual([i["id"] for i in res_desc["items"]], [2, 1])
+
+        # length with len [0, 200]: matching diffs for s1=[50], s2=[150, 180] -> s2 (180) > s1 (50)
+        res_len = self.lib.query(_f(len=[0, 200]), have=set(), sort="length")
+        self.assertEqual([i["id"] for i in res_len["items"]], [2, 1])
+
+    def test_set_size_cached_and_estimated(self):
+        m = self.lib.size_model
+        # Exact cached sizes when video=True on set
+        s_cached = _make_set(10, video=True, size=9_000_000, size_nv=3_000_000, diffs=[_make_diff(1, 3.0, 200)])
+        self.assertEqual(self.lib.set_size(s_cached, video=True), (9_000_000, True))
+        self.assertEqual(self.lib.set_size(s_cached, video=False), (3_000_000, True))
+
+        # Set without video falls back to size when size_nv is absent
+        s_novid_cached = _make_set(11, video=False, size=2_500_000, diffs=[_make_diff(2, 3.0, 100)])
+        self.assertEqual(self.lib.set_size(s_novid_cached, video=True), (2_500_000, True))
+        self.assertEqual(self.lib.set_size(s_novid_cached, video=False), (2_500_000, True))
+
+        # Estimated model with and without video
+        s_est = _make_set(12, video=True, diffs=[_make_diff(3, 3.0, 100), _make_diff(4, 4.0, 200)])
+        expected_nv = int(m["base"] + m["per_sec"] * 200)
+        expected_v = int(m["base"] + m["per_sec"] * 200 + m["video_per_sec"] * 200)
+        self.assertEqual(self.lib.set_size(s_est, video=False), (expected_nv, False))
+        self.assertEqual(self.lib.set_size(s_est, video=True), (expected_v, False))
+
+        # Set without video ignores video=True in estimated model
+        s_est_nv = _make_set(13, video=False, diffs=[_make_diff(5, 3.0, 200)])
+        self.assertEqual(self.lib.set_size(s_est_nv, video=True), (expected_nv, False))
+
+    def test_metacache_multithreaded_save_stress(self):
+        errors: list[Exception] = []
+        n_threads = 8
+        n_iters = 25
+
+        def worker(tid: int):
+            try:
+                for i in range(n_iters):
+                    sid = tid * 1000 + i
+                    self.cache.put(_make_set(sid, title=f"Song {sid}"))
+                    self.cache.put_size(sid, 5_000_000 + i, 2_000_000 + i)
+                    self.cache.save()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(n_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(errors, [])
+
+        self.cache.save(force=True)
+        reloaded = library.MetaCache()
+        self.assertEqual(len(reloaded.sets), n_threads * n_iters)
+        self.assertEqual(len(reloaded.sizes), n_threads * n_iters)
+
+    def test_style_filtering_sorting_coverage_and_put_style(self):
+        sets = [
+            _make_set(1, plays=50, diffs=[_make_diff(11, 5.2, 120, mode=0, st=[72, 18, 10])]),
+            _make_set(2, plays=80, diffs=[_make_diff(21, 5.5, 180, mode=0, st=[15, 75, 10])]),
+            _make_set(3, plays=40, diffs=[_make_diff(31, 5.0, 150, mode=0, st=[20, 20, 60])]),
+            _make_set(4, plays=60, diffs=[_make_diff(41, 5.3, 140, mode=0, st=[40, 40, 20])]),
+            _make_set(5, plays=90, diffs=[_make_diff(51, 5.1, 130, mode=0)]),  # unanalyzed osu!
+            _make_set(6, plays=70, diffs=[_make_diff(61, 4.0, 120, mode=1)]),  # taiko
+        ]
+        self._load_sets(sets)
+
+        res_aim = self.lib.query(_f(styles=["aim"], style_min=45), have=set())
+        self.assertEqual([i["id"] for i in res_aim["items"]], [1])
+        self.assertEqual(res_aim["items"][0]["style"], {"aim": 72, "stream": 18, "tech": 10, "dom": "aim"})
+        self.assertEqual(res_aim["style_eligible"], 5)
+        self.assertEqual(res_aim["style_analyzed"], 4)
+        self.assertEqual(res_aim["style_unanalyzed_diffs"], 1)
+
+        res_stream = self.lib.query(_f(styles=["stream"], style_min=60), have=set())
+        self.assertEqual([i["id"] for i in res_stream["items"]], [2])
+
+        res_tech = self.lib.query(_f(styles=["tech"], style_min=55), have=set())
+        self.assertEqual([i["id"] for i in res_tech["items"]], [3])
+
+        res_hyb = self.lib.query(_f(styles=["hybrid"]), have=set())
+        self.assertEqual([i["id"] for i in res_hyb["items"]], [4])
+
+        # Multi-select OR: aim OR stream
+        res_or = self.lib.query(_f(styles=["aim", "stream"], style_min=45), have=set())
+        self.assertEqual({i["id"] for i in res_or["items"]}, {1, 2})
+
+        # Sorting puts analyzed highest first, unanalyzed last
+        res_sort_aim = self.lib.query(_f(modes=[0]), have=set(), sort="aim_desc")
+        self.assertEqual([i["id"] for i in res_sort_aim["items"]], [1, 4, 3, 2, 5])
+
+        res_sort_str = self.lib.query(_f(modes=[0]), have=set(), sort="stream_desc")
+        self.assertEqual([i["id"] for i in res_sort_str["items"]], [2, 4, 3, 1, 5])
+
+        res_sort_tech = self.lib.query(_f(modes=[0]), have=set(), sort="tech_desc")
+        self.assertEqual([i["id"] for i in res_sort_tech["items"]], [3, 4, 2, 1, 5])
+
+        # put_style updates diff & bumps version
+        v_before = self.lib.version
+        self.lib.put_style(51, [50, 30, 20], save=True)
+        self.assertGreater(self.lib.version, v_before)
+        res_aim2 = self.lib.query(_f(styles=["aim"], style_min=45), have=set())
+        self.assertEqual({i["id"] for i in res_aim2["items"]}, {1, 5})
+
+    def test_player_style_aggregation_and_cache_invalidation(self):
+        # Player profile (has diffs with p > 0): ignores unplayed diffs and non-osu diffs
+        sets = [
+            _make_set(1, plays=100, diffs=[
+                _make_diff(11, 5.2, 120, mode=0, plays=80, st=[75, 15, 10]),
+                _make_diff(12, 3.0, 120, mode=0, plays=0, st=[10, 10, 80]),  # unplayed
+            ]),
+            _make_set(2, plays=60, diffs=[_make_diff(21, 5.0, 120, mode=0, plays=60)]),  # played, unanalyzed
+            _make_set(3, plays=50, diffs=[_make_diff(31, 4.0, 120, mode=1, plays=50)]),  # taiko, ignored
+        ]
+        self._load_sets(sets)
+        ps1 = self.lib.player_style()
+        self.assertIsNotNone(ps1)
+        self.assertEqual(ps1["archetype"], "aim")
+        self.assertEqual(ps1["analyzed"], 1)
+        self.assertEqual(ps1["total"], 2)  # only played osu! diffs 11 and 21
+
+        # Calling put_style updates player_style and invalidates cached result
+        self.lib.put_style(21, [10, 80, 10], save=False)
+        ps2 = self.lib.player_style()
+        self.assertEqual(ps2["analyzed"], 2)
+        self.assertEqual(ps2["total"], 2)
+        self.assertIn(ps2["archetype"], ("aim_stream", "allround", "aim", "stream"))
+
+        # Default list style (all diffs p=0): uses per-set representative style and set plays
+        def_sets = [
+            _make_set(10, plays=100, diffs=[_make_diff(101, 5.0, 120, mode=0, plays=0, st=[15, 75, 10])]),
+            _make_set(11, plays=50, diffs=[_make_diff(111, 5.0, 120, mode=0, plays=0)]),
+        ]
+        self._load_sets(def_sets)
+        ps_def = self.lib.player_style()
+        self.assertEqual(ps_def["archetype"], "stream")
+        self.assertEqual(ps_def["analyzed"], 1)
+        self.assertEqual(ps_def["total"], 2)
+
+
+class TestDownloaderAndState(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.data_path = self.base / "data"
+        self.data_path.mkdir()
+        self.songs_path = self.base / "Songs"
+        self.songs_path.mkdir()
+
+        self._patch_data = mock.patch.object(downloader, "data_dir", return_value=self.data_path)
+        self._patch_data.start()
+        self.addCleanup(self._patch_data.stop)
+
+        # Ensure rate limiters never sleep or carry cooldown across tests
+        self._patch_lim = mock.patch.object(downloader, "limiter_for", return_value=None)
+        self._patch_lim.start()
+        self.addCleanup(self._patch_lim.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+        self.state = downloader.DownloadState()
+        self.dl = downloader.Downloader(self.state)
+
+    def _run_download(self, items: list[dict], fake_get, video: bool = True, on_ok=None):
+        fake_sess = mock.MagicMock()
+        fake_sess.get.side_effect = fake_get
+        with mock.patch.object(downloader, "session", return_value=fake_sess):
+            started = self.dl.start(items, str(self.songs_path), video=video, est_bytes=2048, on_ok=on_ok)
+            self.assertTrue(started)
+            self.dl.thread.join(timeout=5)
+            self.assertFalse(self.dl.thread.is_alive())
+        return fake_sess
+
+    def test_200_valid_pk_zip_saves_osz_and_updates_progress(self):
+        payload = b"PK\x03\x04" + b"x" * 1500
+        ok_ids: list[int] = []
+
+        def fake_get(url, **kwargs):
+            return _FakeResponse(
+                200,
+                headers={"Content-Length": str(len(payload)), "Content-Disposition": 'attachment; filename="12345 Artist - Song.osz"'},
+                chunks=[payload[:700], payload[700:]],
+            )
+
+        self._run_download([{"id": 12345, "title": "Artist - Song"}], fake_get, on_ok=ok_ids.append)
+
+        saved = self.songs_path / "12345 Artist - Song.osz"
+        self.assertTrue(saved.is_file())
+        self.assertEqual(saved.read_bytes(), payload)
+        self.assertEqual(ok_ids, [12345])
+
+        p = self.dl.progress()
+        self.assertTrue(p["finished"])
+        self.assertFalse(p["cancelled"])
+        self.assertEqual(p["ok"], 1)
+        self.assertEqual(p["bytes_done"], len(payload))
+
+    def test_404_across_all_mirrors_marks_unavailable_and_missing(self):
+        urls_called: list[str] = []
+
+        def fake_get(url, **kwargs):
+            urls_called.append(url)
+            return _FakeResponse(404)
+
+        self._run_download([{"id": 55555, "title": "Missing Map"}], fake_get)
+
+        self.assertEqual(len(urls_called), len(net.MIRRORS))
+        self.assertIn(55555, self.state.unavailable)
+        self.assertIn(55555, self.state.skipped())
+        p = self.dl.progress()
+        self.assertEqual(p["missing"], 1)
+        self.assertEqual(p["ok"], 0)
+
+    def test_429_cooldown_falls_back_to_nerinyan(self):
+        payload = b"PK\x03\x04" + b"y" * 1200
+        urls_called: list[str] = []
+
+        def fake_get(url, **kwargs):
+            urls_called.append(url)
+            if "osu.direct" in url:
+                return _FakeResponse(429, headers={"Retry-After": "30"})
+            if "nerinyan" in url:
+                return _FakeResponse(200, headers={"Content-Length": str(len(payload))}, chunks=[payload])
+            return _FakeResponse(500)
+
+        self._run_download(
+            [{"id": 111, "title": "Map 1"}, {"id": 222, "title": "Map 2"}],
+            fake_get,
+        )
+
+        # Item 1 hits osu.direct (429) then nerinyan (200); item 2 skips osu.direct while on cooldown
+        self.assertEqual(len(urls_called), 3)
+        self.assertIn("osu.direct", urls_called[0])
+        self.assertIn("nerinyan", urls_called[1])
+        self.assertIn("nerinyan", urls_called[2])
+        self.assertTrue((self.songs_path / "111.osz").is_file())
+        self.assertTrue((self.songs_path / "222.osz").is_file())
+        self.assertEqual(self.dl.progress()["ok"], 2)
+
+    def test_invalid_non_pk_payload_fails_reaches_max_fails_and_reset_clears(self):
+        bad_payload = b"<html>Not a zip</html>" * 100
+
+        def fake_get(url, **kwargs):
+            return _FakeResponse(200, headers={"Content-Length": str(len(bad_payload))}, chunks=[bad_payload])
+
+        for attempt in range(1, downloader.MAX_FAILS + 1):
+            self._run_download([{"id": 777, "title": "Broken"}], fake_get)
+            self.assertEqual(self.state.fails.get(777), attempt)
+            self.assertEqual(self.dl.progress()["failed"], 1)
+            if attempt < downloader.MAX_FAILS:
+                self.assertNotIn(777, self.state.skipped())
+
+        self.assertIn(777, self.state.skipped())
+        self.assertFalse((self.songs_path / "777.osz").exists())
+
+        self.state.reset()
+        self.assertEqual(self.state.fails, {})
+        self.assertEqual(self.state.unavailable, set())
+        self.assertNotIn(777, self.state.skipped())
+
+    def test_pause_and_cancel_while_paused_exits_cleanly(self):
+        paused_reached = threading.Event()
+
+        def on_iter(idx, chunk):
+            self.dl.pause()
+            paused_reached.set()
+
+        def fake_get(url, **kwargs):
+            return _FakeResponse(
+                200,
+                headers={"Content-Length": "4096"},
+                chunks=[b"PK\x03\x04" + b"z" * 1024, b"z" * 1024],
+                on_iter=on_iter,
+            )
+
+        fake_sess = mock.MagicMock()
+        fake_sess.get.side_effect = fake_get
+
+        with mock.patch.object(downloader, "session", return_value=fake_sess):
+            self.assertTrue(self.dl.start([{"id": 888, "title": "PauseTest"}], str(self.songs_path), True, 4096))
+            self.assertTrue(paused_reached.wait(timeout=2))
+            self.dl.cancel()
+            self.dl.thread.join(timeout=2)
+
+        self.assertFalse(self.dl.thread.is_alive())
+        p = self.dl.progress()
+        self.assertTrue(p["cancelled"])
+        self.assertFalse(p["running"])
+        self.assertTrue(p["finished"])
+        self.assertFalse((self.songs_path / "888.osz.part").exists())
+
+    def test_clear_finished(self):
+        payload = b"PK\x03\x04" + b"a" * 1100
+
+        def fake_get(url, **kwargs):
+            return _FakeResponse(200, headers={"Content-Length": str(len(payload))}, chunks=[payload])
+
+        self._run_download([{"id": 999, "title": "Done"}], fake_get)
+        self.assertTrue(self.dl.progress()["finished"])
+        self.dl.clear_finished()
+        self.assertFalse(self.dl.progress()["finished"])
+
+
+class TestOsuApi(unittest.TestCase):
+    def test_user_url_and_handle_parsing(self):
+        cases = [
+            ("https://osu.ppy.sh/users/2/osu", "/users/2", {"key": "id"}),
+            ("http://osu.ppy.sh/u/2?x=1", "/users/2", {"key": "id"}),
+            ("@peppy", "/users/peppy", {"key": "username"}),
+            ("2", "/users/2", {"key": "id"}),
+        ]
+        for raw, expected_path, expected_params in cases:
+            with self.subTest(raw=raw):
+                api = osu_api.OsuApi("123", "secret_value")
+                with mock.patch.object(api, "get", return_value={"id": 2, "username": "peppy"}) as m_get:
+                    res = api.user(raw)
+                self.assertEqual(res["id"], 2)
+                m_get.assert_called_once_with(expected_path, expected_params)
+
+    def test_user_numeric_falls_back_to_username_and_raises_not_found(self):
+        api = osu_api.OsuApi("123", "secret_value")
+        with mock.patch.object(api, "get", side_effect=[None, {"id": 99, "username": "1234"}]) as m_get:
+            res = api.user("1234")
+        self.assertEqual(res["id"], 99)
+        self.assertEqual(m_get.call_args_list[0].args, ("/users/1234", {"key": "id"}))
+        self.assertEqual(m_get.call_args_list[1].args, ("/users/1234", {"key": "username"}))
+
+        with mock.patch.object(api, "get", return_value=None):
+            with self.assertRaises(osu_api.ApiError) as ctx:
+                api.user("nobody_here")
+            self.assertEqual(ctx.exception.code, "user_not_found")
+
+
+class TestMainApi(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.data_path = self.root / "appdata"
+        self.res_path = self.root / "res"
+        self.songs_path = self.root / "Songs"
+        self.data_path.mkdir()
+        (self.res_path / "data").mkdir(parents=True)
+        self.songs_path.mkdir()
+
+        # Populate Songs with one installed set (101) and one failed-import set (102)
+        (self.songs_path / "101 Installed - Map").mkdir()
+        failed_dir = self.songs_path / "Failed"
+        failed_dir.mkdir()
+        (failed_dir / "102 Failed - Import.osz").write_bytes(b"bad")
+
+        # Bundled default_list.json.gz with full=True so no background enrichment threads start
+        default_sets = [
+            _make_set(101, artist="Alpha", title="Installed", plays=100, full=True),
+            _make_set(102, artist="Beta", title="FailedImport", plays=80, full=True),
+            _make_set(103, artist="Gamma", title="Available", plays=60, full=True),
+        ]
+        library.write_json_gz(
+            self.res_path / "data" / "default_list.json.gz",
+            {"name": "Default Pack", "generated": "2026-01-01", "sets": default_sets},
+        )
+
+        # Pre-configure songs_dir in temp settings.json
+        (self.data_path / "settings.json").write_text(
+            json.dumps({"songs_dir": str(self.songs_path)}),
+            encoding="utf-8",
+        )
+
+        patchers = [
+            mock.patch("core.settings.data_dir", return_value=self.data_path),
+            mock.patch("core.library.data_dir", return_value=self.data_path),
+            mock.patch("core.library.resource_dir", return_value=self.res_path),
+            mock.patch("core.style_calc.data_dir", return_value=self.data_path),
+            mock.patch("core.downloader.data_dir", return_value=self.data_path),
+            mock.patch("core.pp_calc.data_dir", return_value=self.data_path),
+            mock.patch.object(main, "data_dir", return_value=self.data_path),
+            mock.patch.object(main, "resource_dir", return_value=self.res_path),
+            mock.patch.object(main, "detect_songs_dir", return_value=None),
+        ]
+        for p in patchers:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+        self.api = main.Api()
+        self.addCleanup(self._cleanup_api)
+
+    def _cleanup_api(self):
+        self.api.stop_styles()
+        if self.api._style_thread and self.api._style_thread.is_alive():
+            self.api._style_thread.join(timeout=3)
+        self.api._lib.stop_background()
+
+    def test_init_set_lang_save_filters_status_and_query_have_vs_blocked(self):
+        info = self.api.init()
+        self.assertEqual(info["lang"], "uk")
+        self.assertTrue(info["songs_ok"])
+        self.assertEqual(info["total_sets"], 3)
+        self.assertEqual(info["source"]["name"], "Default Pack")
+        self.assertIn("player_style", info)
+
+        self.api.set_lang("en")
+        self.api.save_filters({"min_plays": 50, "skip_have": True})
+        info2 = self.api.init()
+        self.assertEqual(info2["lang"], "en")
+        self.assertEqual(info2["filters"], {"min_plays": 50, "skip_have": True})
+
+        q = self.api.query(_f())
+        self.assertEqual(q["matched"], 3)
+        self.assertEqual(q["have"], 1)
+        self.assertEqual(q["blocked"], 1)
+        self.assertEqual(q["count"], 1)  # only set 103 is downloadable
+        by_id = {it["id"]: it for it in q["items"]}
+        self.assertTrue(by_id[101]["have"])
+        self.assertFalse(by_id[101]["blocked"])
+        self.assertFalse(by_id[102]["have"])
+        self.assertTrue(by_id[102]["blocked"])
+        self.assertFalse(by_id[103]["have"])
+        self.assertFalse(by_id[103]["blocked"])
+
+        st = self.api.status()
+        self.assertIn("version", st)
+        self.assertIn("source", st)
+        self.assertIn("load", st)
+        self.assertIn("enrich", st)
+        self.assertIn("sizes", st)
+        self.assertIn("styles", st)
+        self.assertIn("player_style", st)
+        self.assertIn("download", st)
+
+    def test_save_key_format_rejection_and_clear_download(self):
+        with mock.patch.object(main, "OsuApi") as m_osu:
+            self.assertEqual(self.api.save_key("not_a_number", "1234567890"), {"ok": False, "error": "format"})
+            self.assertEqual(self.api.save_key("12345", "short"), {"ok": False, "error": "format"})
+            self.assertEqual(self.api.save_key("", ""), {"ok": False, "error": "format"})
+            m_osu.assert_not_called()
+
+        self.api._dl.p["finished"] = True
+        self.api._dl.p["running"] = False
+        self.assertTrue(self.api.status()["download"]["finished"])
+        self.api.clear_download()
+        self.assertFalse(self.api.status()["download"]["finished"])
+
+    def test_set_details_returns_pp_and_mods(self):
+        osu_sample = (
+            "osu file format v14\n\n[General]\nMode: 0\n\n[Metadata]\n"
+            "Title:Available\nBeatmapID:1031\nBeatmapSetID:103\n\n"
+            "[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\n"
+            "SliderMultiplier:1.4\nSliderTickRate:1\n\n[TimingPoints]\n0,300,4,2,0,100,1,0\n\n"
+            "[HitObjects]\n100,100,0,1,0,0:0:0:0:\n250,150,300,1,0,0:0:0:0:\n"
+            "400,200,600,1,0,0:0:0:0:\n150,300,900,1,0,0:0:0:0:\n"
+        )
+        set_dir = self.songs_path / "103 Gamma - Available"
+        set_dir.mkdir()
+        (set_dir / "diff.osu").write_text(osu_sample, encoding="utf-8")
+        # Set 103 in setUp has diff id=1 from _make_diff; adjust its id and add a second unplayed high-SR diff
+        self.api._lib.sets[103]["diffs"][0]["id"] = 1031
+        self.api._lib.sets[103]["diffs"][0]["p"] = 5
+        self.api._lib.sets[103]["diffs"].append(_make_diff(1032, 7.5, 120, plays=0, version="Extra"))
+        (set_dir / "diff2.osu").write_text(osu_sample.replace("BeatmapID:1031", "BeatmapID:1032"), encoding="utf-8")
+
+        res = self.api.set_details(103, mods=["DT"], filters=_f(sr=[0, 5.0], played_only=True), show_all=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mods"], ["DT"])
+        self.assertEqual(res["total_diffs"], 2)
+        self.assertFalse(res["show_all"])
+        self.assertEqual(len(res["diffs"]), 1)
+        self.assertEqual(res["diffs"][0]["id"], 1031)
+        self.assertTrue(res["diffs"][0]["ok"])
+        d0 = res["diffs"][0]
+        self.assertIn("pp", d0)
+        self.assertIsNotNone(d0["pp"])
+        self.assertLessEqual(d0["pp"]["95"], d0["pp"]["100"])
+
+        res_all = self.api.set_details(103, mods=["DT"], filters=_f(sr=[0, 5.0], played_only=True), show_all=True)
+        self.assertTrue(res_all["ok"])
+        self.assertTrue(res_all["show_all"])
+        self.assertEqual(res_all["total_diffs"], 2)
+        self.assertEqual(len(res_all["diffs"]), 2)
+        self.assertTrue(res_all["diffs"][0]["ok"])
+        self.assertFalse(res_all["diffs"][1]["ok"])
+        self.assertEqual(self.api.set_details(999999), {"ok": False, "error": "not_found"})
+
+    def test_set_details_nm_caches_style_and_analyze_styles(self):
+        # Build a valid >=5 object osu!standard chart
+        objs = "\n".join(
+            f"{100 + (i % 2) * 260},{100 + (i * 53) % 200},{i * 167},1,0,0:0:0:0:"
+            for i in range(40)
+        )
+        osu_jumps = (
+            "osu file format v14\n\n[General]\nMode: 0\n\n[Metadata]\n"
+            "Title:Available\nBeatmapID:1031\nBeatmapSetID:103\n\n"
+            "[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\n"
+            "SliderMultiplier:1.8\nSliderTickRate:1\n\n[TimingPoints]\n0,333.333,4,2,0,100,1,0\n\n"
+            f"[HitObjects]\n{objs}\n"
+        )
+        set_dir = self.songs_path / "103 Gamma - Available"
+        set_dir.mkdir()
+        (set_dir / "diff.osu").write_text(osu_jumps, encoding="utf-8")
+        self.api._lib.sets[103]["diffs"][0]["id"] = 1031
+
+        res_nm = self.api.set_details(103, mods=[])
+        self.assertTrue(res_nm["ok"])
+        d0 = res_nm["diffs"][0]
+        self.assertIsNotNone(d0["style"])
+        self.assertEqual(d0["style"]["aim"] + d0["style"]["stream"] + d0["style"]["tech"], 100)
+        self.assertEqual(d0["style"]["dom"], "aim")
+
+        # Persisted into Library so query() returns style & matches aim filter
+        q = self.api.query(_f(styles=["aim"], style_min=45))
+        self.assertEqual([it["id"] for it in q["items"]], [103])
+        self.assertIsNotNone(q["items"][0]["style"])
+
+        # analyze_styles runs cleanly in background with mocked remote fetch
+        with mock.patch.object(self.api._pp, "_fetch_public_osu", return_value=osu_jumps.encode("utf-8")):
+            n = self.api.analyze_styles(_f())
+            self.assertGreaterEqual(n, 1)
+            if self.api._style_thread:
+                self.api._style_thread.join(timeout=5)
+                self.assertFalse(self.api._style_thread.is_alive())
+            self.assertEqual(self.api.status()["styles"]["done"], n)
+
+
+class TestPPCalculator(unittest.TestCase):
+    _MINIMAL_OSU = (
+        "osu file format v14\n\n"
+        "[General]\nMode: 0\n\n"
+        "[Metadata]\nTitle:Test\nArtist:Tester\nCreator:Mapper\nVersion:Insane\n"
+        "BeatmapID:9001\nBeatmapSetID:900\n\n"
+        "[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\n"
+        "SliderMultiplier:1.8\nSliderTickRate:1\n\n"
+        "[TimingPoints]\n0,300,4,2,0,100,1,0\n\n"
+        "[HitObjects]\n"
+        "100,120,0,1,0,0:0:0:0:\n"
+        "260,160,150,1,0,0:0:0:0:\n"
+        "400,260,300,1,0,0:0:0:0:\n"
+        "180,320,450,1,0,0:0:0:0:\n"
+        "340,120,600,1,0,0:0:0:0:\n"
+        "120,220,750,1,0,0:0:0:0:\n"
+        "280,300,900,1,0,0:0:0:0:\n"
+        "420,140,1050,1,0,0:0:0:0:\n"
+    )
+
+    def test_normalize_mods(self):
+        self.assertEqual(pp_calc.normalize_mods(["NM"]), ([], 0))
+        self.assertEqual(pp_calc.normalize_mods("DTHD"), (["HD", "DT"], 8 + 64))
+        self.assertEqual(pp_calc.normalize_mods(["DT", "HT", "DT"]), (["DT"], 64))
+        self.assertEqual(pp_calc.normalize_mods(["HT", "DT"]), (["DT"], 64))
+        self.assertEqual(pp_calc.normalize_mods(["DT", "HT"]), (["HT"], 256))
+        self.assertEqual(pp_calc.normalize_mods(["HR", "EZ"]), (["EZ"], 2))
+        self.assertEqual(pp_calc.normalize_mods(["EZ", "HR", "HD", "HD"]), (["HD", "HR"], 8 + 16))
+
+    def test_calculate_set_from_local_songs_across_mods(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_path = root / "appdata"
+            songs_path = root / "Songs"
+            data_path.mkdir()
+            set_dir = songs_path / "900 Tester - Test"
+            set_dir.mkdir(parents=True)
+            (set_dir / "Tester - Test (Mapper) [Insane].osu").write_text(self._MINIMAL_OSU, encoding="utf-8")
+
+            with mock.patch.object(pp_calc, "data_dir", return_value=data_path):
+                calc = pp_calc.PPCalculator()
+                set_obj = {
+                    "id": 900,
+                    "status": "ranked",
+                    "diffs": [{"id": 9001, "v": "Insane", "m": 0, "sr": 5.0, "len": 120, "p": 42}],
+                }
+
+                results = {}
+                for label, mods in [
+                    ("NM", []),
+                    ("HR", ["HR"]),
+                    ("DT", ["DT"]),
+                    ("HDDT", ["HD", "DT"]),
+                    ("EZ", ["EZ"]),
+                    ("HT", ["HT"]),
+                ]:
+                    norm, diffs = calc.calculate_set(set_obj, mods, songs_dir=songs_path)
+                    self.assertEqual(len(diffs), 1)
+                    d = diffs[0]
+                    self.assertEqual(d["error"], "")
+                    self.assertGreater(d["sr"], 0)
+                    self.assertIsNotNone(d["pp"])
+                    self.assertLessEqual(d["pp"]["95"], d["pp"]["98"])
+                    self.assertLessEqual(d["pp"]["98"], d["pp"]["99"])
+                    self.assertLessEqual(d["pp"]["99"], d["pp"]["100"])
+                    results[label] = d
+
+                self.assertEqual(results["NM"]["len"], 120)
+                self.assertLess(results["DT"]["len"], 120)
+                self.assertGreater(results["HT"]["len"], 120)
+                self.assertNotEqual(results["DT"]["sr"], results["NM"]["sr"])
+                self.assertGreater(results["DT"]["pp"]["100"], results["NM"]["pp"]["100"])
+                self.assertGreater(results["HR"]["ar"], results["NM"]["ar"])
+                self.assertLess(results["EZ"]["ar"], results["NM"]["ar"])
+                self.assertEqual(results["NM"]["p"], 42)
+
+
+class TestStyleCalc(unittest.TestCase):
+    @staticmethod
+    def _build_osu(objs: list[str], tps: str = "0,333.333,4,2,0,100,1,0", mode: int = 0, sm: float = 1.8) -> bytes:
+        return (
+            "osu file format v14\n\n"
+            f"[General]\nMode: {mode}\n\n"
+            "[Metadata]\nTitle:Test\nArtist:Tester\nCreator:Mapper\nVersion:Diff\n\n"
+            f"[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\n"
+            f"SliderMultiplier:{sm}\nSliderTickRate:1\n\n"
+            f"[TimingPoints]\n{tps}\n\n"
+            "[HitObjects]\n" + "\n".join(objs) + "\n"
+        ).encode("utf-8")
+
+    def test_archetypes_sum_to_100_and_dominate_correctly(self):
+        jumps = [
+            f"{100 + (i % 2) * 260 + ((i // 2) % 3) * 30},{80 + ((i * 73) % 240)},{int(round(i * 166.667))},1,0,0:0:0:0:"
+            for i in range(120)
+        ]
+        aim_sl = []
+        t = 0.0
+        for i in range(100):
+            x = 90 + (i % 2) * 230 + ((i // 2) % 3) * 35
+            y = 90 + ((i * 79) % 200)
+            if i % 4 == 3:
+                x2 = min(470, max(40, x + (80 if x < 256 else -80)))
+                aim_sl.append(f"{x},{y},{int(t)},2,0,L|{x2}:{y},1,80")
+                t += 333.333
+            else:
+                aim_sl.append(f"{x},{y},{int(t)},1,0,0:0:0:0:")
+                t += 166.667
+
+        streams = [
+            f"{int(256 + 120 * math.cos(i * 0.25))},{int(192 + 100 * math.sin(i * 0.25))},{int(round(i * 83.333))},1,0,0:0:0:0:"
+            for i in range(240)
+        ]
+
+        tech_sl = []
+        tps_tech = (
+            "0,350,4,2,0,100,1,0\n2000,-50,4,2,0,100,0,0\n"
+            "4000,-140,4,2,0,100,0,0\n6000,-40,4,2,0,100,0,0\n8000,-120,4,2,0,100,0,0"
+        )
+        t = 0.0
+        for i in range(90):
+            x1 = 80 + ((i * 137) % 340)
+            y1 = 60 + ((i * 97) % 260)
+            if i % 3 != 0:
+                x2 = min(480, max(40, x1 + (110 if i % 2 == 0 else -110)))
+                y2 = min(350, max(40, y1 + (90 if i % 4 < 2 else -90)))
+                x3 = min(480, max(40, x1 + (-60 if i % 2 == 0 else 60)))
+                tech_sl.append(f"{x1},{y1},{int(t)},2,0,B|{x2}:{y2}|{x3}:{min(350, y2 + 40)},{2 if i % 4 == 0 else 1},180")
+                t += 233 if i % 5 == 0 else 175
+            else:
+                tech_sl.append(f"{x1},{y1},{int(t)},1,0,0:0:0:0:")
+                t += 116 if i % 2 == 0 else 87
+
+        rhythm_tech = []
+        t = 0.0
+        gaps = [83, 83, 250, 111, 111, 111, 167, 83, 250, 167, 83, 83, 83, 250]
+        for i in range(140):
+            x = 120 + ((i * 93) % 280)
+            y = 90 + ((i * 67) % 210)
+            rhythm_tech.append(f"{x},{y},{int(t)},1,0,0:0:0:0:")
+            t += gaps[i % len(gaps)]
+
+        hybrid = []
+        t = 0.0
+        for i in range(60):
+            hybrid.append(f"{100 + (i % 2) * 240},{100 + ((i * 61) % 200)},{int(t)},1,0,0:0:0:0:")
+            t += 166.667
+        for i in range(120):
+            hybrid.append(f"{int(256 + 110 * math.cos(i * 0.25))},{int(192 + 90 * math.sin(i * 0.25))},{int(t)},1,0,0:0:0:0:")
+            t += 83.333
+
+        for raw, exp_dom, idx, min_val in [
+            (self._build_osu(jumps), "aim", 0, 60),
+            (self._build_osu(aim_sl), "aim", 0, 60),
+            (self._build_osu(streams), "stream", 1, 60),
+            (self._build_osu(tech_sl, tps_tech, sm=2.4), "tech", 2, 50),
+            (self._build_osu(rhythm_tech), "tech", 2, 45),
+        ]:
+            res = style_calc.analyze_osu_style(raw)
+            self.assertIsNotNone(res)
+            self.assertEqual(sum(res), 100)
+            self.assertGreaterEqual(res[idx], min_val, msg=f"got {res} expected idx {idx} >= {min_val}")
+            self.assertEqual(style_calc.dominant_style(*res), exp_dom, msg=f"got {res}")
+
+        hyb = style_calc.analyze_osu_style(self._build_osu(hybrid))
+        self.assertIsNotNone(hyb)
+        self.assertEqual(sum(hyb), 100)
+        self.assertGreaterEqual(hyb[0], 30)
+        self.assertGreaterEqual(hyb[1], 35)
+        self.assertLessEqual(hyb[2], 20)
+
+    def test_non_osu_and_short_maps_return_none(self):
+        short_objs = [f"{100 + i * 20},100,{i * 200},1,0,0:0:0:0:" for i in range(3)]
+        self.assertIsNone(style_calc.analyze_osu_style(self._build_osu(short_objs)))
+        taiko_objs = [f"256,192,{i * 150},1,0,0:0:0:0:" for i in range(20)]
+        self.assertIsNone(style_calc.analyze_osu_style(self._build_osu(taiko_objs, mode=1)))
+        self.assertIsNone(style_calc.analyze_osu_style(b"invalid"))
+
+    def test_style_matches_and_cache_roundtrip(self):
+        self.assertTrue(style_calc.style_matches(None, set()))
+        self.assertFalse(style_calc.style_matches(None, {"aim"}))
+        self.assertTrue(style_calc.style_matches([60, 25, 15], {"aim"}, 50))
+        self.assertFalse(style_calc.style_matches([44, 36, 20], {"aim"}, 45))
+        self.assertTrue(style_calc.style_matches([44, 42, 14], {"hybrid"}))
+        self.assertFalse(style_calc.style_matches([70, 20, 10], {"hybrid"}))
+        self.assertTrue(style_calc.style_matches([20, 65, 15], {"aim", "stream"}, 60))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "styles_cache.json.gz"
+            c = style_calc.StyleCache(p)
+            c.put(1001, [70, 20, 10])
+            c.absorb([{"id": 1, "diffs": [{"id": 1001, "st": [10, 80, 10]}, {"id": 1002, "st": [25, 25, 50]}]}])
+            c.save(force=True)
+
+            c2 = style_calc.StyleCache(p)
+            self.assertEqual(c2.get(1001), [70, 20, 10])  # absorb did not overwrite
+            self.assertEqual(c2.get(1002), [25, 25, 50])
+
+    def test_player_archetype_and_classify_player_style(self):
+        self.assertEqual(style_calc.player_archetype(60, 25, 15), "aim")
+        self.assertEqual(style_calc.player_archetype(25, 58, 17), "stream")
+        self.assertEqual(style_calc.player_archetype(25, 25, 50), "tech")
+        self.assertEqual(style_calc.player_archetype(42, 40, 18), "aim_stream")
+        self.assertEqual(style_calc.player_archetype(42, 24, 34), "aim_tech")
+        self.assertEqual(style_calc.player_archetype(24, 42, 34), "stream_tech")
+        self.assertEqual(style_calc.player_archetype(34, 33, 33), "allround")
+
+        none_res = style_calc.classify_player_style([], 15)
+        self.assertEqual(none_res["archetype"], "none")
+        self.assertEqual(none_res["analyzed"], 0)
+        self.assertEqual(none_res["total"], 15)
+
+        # Sublinear log1p weighting prevents one map with 500 plays from drowning out many maps
+        samples = [([80, 10, 10], math.log1p(500))] + [([15, 75, 10], math.log1p(20)) for _ in range(10)]
+        agg = style_calc.classify_player_style(samples, 11)
+        self.assertEqual(agg["analyzed"], 11)
+        self.assertEqual(agg["stream"] + agg["aim"] + agg["tech"], 100)
+        self.assertEqual(agg["archetype"], "stream")
+
+
+class TestBrandingAndWebBundle(unittest.TestCase):
+    def test_branding_constants_and_resource_dir(self):
+        from core import paths
+
+        self.assertEqual(paths.APP_AUTHOR, "bevzun")
+        self.assertEqual(paths.APP_REPO_URL, "https://github.com/bevzun/osu-map-downloader")
+        self.assertIn("bevzun", paths.APP_COPYRIGHT)
+        res = paths.resource_dir()
+        self.assertTrue(res.is_dir())
+        self.assertTrue((res / "data" / "default_list.json.gz").is_file())
+
+    def test_build_web_bundle_and_roundtrip(self):
+        import importlib.util
+        import tools.build_web_bundle as wb
+
+        html = wb.build_html()
+        self.assertIn("<style>", html)
+        self.assertIn("</style>", html)
+        self.assertIn("<script>", html)
+        self.assertNotIn('<link rel="stylesheet" href="style.css">', html)
+        self.assertNotIn('<script src="i18n.js"></script>', html)
+        self.assertNotIn('<script src="app.js"></script>', html)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_path = Path(tmp) / "_embedded_web.py"
+            wb.write_embedded_module(mod_path)
+            raw_code = mod_path.read_bytes()
+            self.assertNotIn(b"window.I18N", raw_code)
+            spec = importlib.util.spec_from_file_location("_test_embedded_web", mod_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            self.assertEqual(mod.get_html(), html)
+
+
+if __name__ == "__main__":
+    unittest.main()
