@@ -69,6 +69,8 @@
     autoCollection: false,
     colInfo: null,
     lastAutoCol: null,
+    checkUpdates: true,
+    updateStatus: null,
   };
 
   // ---------------------------------------------------------------- helpers
@@ -1240,7 +1242,61 @@
     updateRefineButton();
     renderStyleStatus();
     renderDownloadPanel(st.download || {}, st.auto_collection || null);
+    renderUpdateBanner(st.update || null);
     renderSourceUI();
+  }
+
+  function updateErrText(code) {
+    if (!code) return "";
+    if (code === "network") return t("upd_err_network");
+    if (code === "hash_mismatch") return t("upd_err_hash");
+    if (code === "dev") return t("upd_err_dev");
+    return t("upd_err_generic");
+  }
+
+  function renderUpdateBanner(upd) {
+    const box = $("#updateBanner");
+    if (!box) return;
+    state.updateStatus = upd || null;
+    if (!upd) {
+      box.classList.add("hidden");
+      return;
+    }
+    const busy = upd.state === "downloading" || upd.state === "verifying" || upd.state === "applying";
+    const show = Boolean(upd.banner_visible || busy);
+    box.classList.toggle("hidden", !show);
+    if (!show) return;
+
+    $("#updTitle").textContent = t("upd_title", { v: upd.version || "?" });
+    $("#updSummary").textContent = upd.summary || t("upd_summary_fallback");
+
+    const progBox = $("#updProgBox");
+    progBox.classList.toggle("hidden", !busy);
+    if (upd.state === "downloading") {
+      const pct = upd.total > 0 ? Math.min(100, (upd.got / upd.total) * 100) : 0;
+      $("#updBar").style.width = `${pct.toFixed(1)}%`;
+      $("#updProgText").textContent = t("upd_downloading", {
+        got: formatBytes(upd.got || 0),
+        total: upd.total > 0 ? formatBytes(upd.total) : "?",
+      });
+    } else if (upd.state === "verifying") {
+      $("#updBar").style.width = "100%";
+      $("#updProgText").textContent = t("upd_verifying");
+    } else if (upd.state === "applying") {
+      $("#updBar").style.width = "100%";
+      $("#updProgText").textContent = t("upd_applying");
+    }
+
+    const errEl = $("#updErr");
+    const hasErr = upd.state === "error" && upd.error;
+    errEl.classList.toggle("hidden", !hasErr);
+    errEl.textContent = hasErr ? updateErrText(upd.error) : "";
+
+    $("#btnUpdInstall").classList.toggle("hidden", busy);
+    $("#btnUpdGitHub").classList.toggle("hidden", busy);
+    $("#btnUpdSkip").classList.toggle("hidden", busy);
+    $("#btnUpdCancel").classList.toggle("hidden", upd.state !== "downloading");
+    $("#btnUpdLater").classList.toggle("hidden", busy);
   }
 
   function renderAutoCollectionMsg(res) {
@@ -1394,6 +1450,8 @@
     $("#keyMsg").textContent = "";
     $("#keyMsg").className = "small";
     $("#resetMsg").textContent = "";
+    $("#updCheckMsg").textContent = "";
+    $("#updCheckMsg").className = "small";
     $("#keyId").value = state.clientId || "";
     $("#keySecret").value = "";
     renderKeySection();
@@ -1747,6 +1805,73 @@
     $("#btnOpenRepo").addEventListener("click", () => {
       if (state.repoUrl) api().open_url(state.repoUrl);
     });
+
+    // Updates UI & Settings controls
+    $("#optCheckUpdates").addEventListener("change", async () => {
+      state.checkUpdates = $("#optCheckUpdates").checked;
+      await api().set_check_updates(state.checkUpdates);
+    });
+
+    $("#btnCheckUpdates").addEventListener("click", async () => {
+      const msg = $("#updCheckMsg");
+      const btn = $("#btnCheckUpdates");
+      btn.disabled = true;
+      msg.className = "small muted";
+      msg.textContent = t("upd_checking");
+      try {
+        const res = await api().check_updates();
+        renderUpdateBanner(res);
+        if (res && res.state === "error") {
+          msg.className = "small bad";
+          msg.textContent = updateErrText(res.error);
+        } else if (res && res.available) {
+          msg.className = "small ok";
+          msg.textContent = t("upd_found_inline", { v: res.version });
+        } else {
+          msg.className = "small ok";
+          msg.textContent = t("upd_up_to_date");
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("#btnUpdLater").addEventListener("click", async () => {
+      await api().dismiss_update(false);
+      $("#updateBanner").classList.add("hidden");
+    });
+
+    $("#btnUpdSkip").addEventListener("click", async () => {
+      await api().dismiss_update(true);
+      $("#updateBanner").classList.add("hidden");
+    });
+
+    $("#btnUpdGitHub").addEventListener("click", () => {
+      const url = (state.updateStatus && state.updateStatus.url) || state.repoUrl;
+      if (url) api().open_url(url);
+    });
+
+    $("#btnUpdCancel").addEventListener("click", async () => {
+      await api().cancel_update();
+      await pollStatus();
+    });
+
+    $("#btnUpdInstall").addEventListener("click", async () => {
+      const upd = state.updateStatus;
+      if (!upd || !upd.can_install) {
+        const url = (upd && upd.url) || state.repoUrl;
+        if (url) api().open_url(url);
+        return;
+      }
+      const res = await api().install_update();
+      if (res && !res.ok) {
+        const errEl = $("#updErr");
+        errEl.classList.remove("hidden");
+        errEl.textContent = updateErrText(res.error);
+      } else {
+        await pollStatus();
+      }
+    });
   }
 
   async function boot() {
@@ -1767,6 +1892,8 @@
     state.playerStyle = info.player_style || null;
     state.autoCollection = Boolean(info.auto_collection);
     $("#optAutoCollection").checked = state.autoCollection;
+    state.checkUpdates = info.check_updates !== false;
+    $("#optCheckUpdates").checked = state.checkUpdates;
 
     applyFilters(info.filters);
     setActiveSourceTab(state.source.kind === "player" ? "player" : "default");

@@ -634,6 +634,7 @@ class TestMainApi(unittest.TestCase):
             mock.patch.object(main, "data_dir", return_value=self.data_path),
             mock.patch.object(main, "resource_dir", return_value=self.res_path),
             mock.patch.object(main, "detect_songs_dir", return_value=None),
+            mock.patch("core.updater.Updater.check_async"),
         ]
         for p in patchers:
             p.start()
@@ -1207,6 +1208,178 @@ class TestCollections(unittest.TestCase):
                 self.assertTrue(created["ok"])
                 self.assertEqual(created["total"], 1)
                 self.assertTrue((osu_root / "collection.db").is_file())
+
+
+class TestUpdater(unittest.TestCase):
+    def test_parse_version_and_is_newer(self):
+        from core import updater
+
+        self.assertEqual(updater.parse_version("v0.3.0"), (0, 3, 0))
+        self.assertEqual(updater.parse_version("0.10.2"), (0, 10, 2))
+        self.assertEqual(updater.parse_version("bad"), (0,))
+        self.assertTrue(updater.is_newer("v0.3.0", "0.2.0"))
+        self.assertTrue(updater.is_newer("v0.10.0", "0.3.0"))
+        self.assertFalse(updater.is_newer("v0.3.0", "0.3.0"))
+        self.assertFalse(updater.is_newer("v0.2.9", "0.3.0"))
+        self.assertTrue(updater.is_newer("1.0", "0.9.9"))
+
+    def test_check_latest_release_sha256_and_untrusted_url(self):
+        from core import updater
+
+        digest_hex = "a" * 64
+        body_hex = "b" * 64
+
+        class _JsonResp:
+            def __init__(self, code: int, js: dict):
+                self.status_code = code
+                self._js = js
+
+            def json(self):
+                return self._js
+
+        # 1. Valid trusted release using asset digest
+        sess1 = mock.MagicMock()
+        sess1.get.return_value = _JsonResp(200, {
+            "tag_name": "v9.9.9",
+            "html_url": "https://github.com/bevzun/osu-map-downloader/releases/tag/v9.9.9",
+            "body": "## Release\n- Added cool feature\n- Fixed bug",
+            "assets": [{
+                "name": "OsuMapDownloader-v9.9.9-win64.zip",
+                "browser_download_url": "https://github.com/bevzun/osu-map-downloader/releases/download/v9.9.9/OsuMapDownloader-v9.9.9-win64.zip",
+                "size": 1234567,
+                "digest": f"sha256:{digest_hex}",
+            }],
+        })
+        with mock.patch.object(updater, "session", return_value=sess1), \
+             mock.patch.object(updater, "can_self_update", return_value=True):
+            res = updater.check_latest_release("0.3.0")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["available"])
+        self.assertEqual(res["version"], "9.9.9")
+        self.assertEqual(res["sha256"], digest_hex)
+        self.assertTrue(res["can_install"])
+        self.assertIn("Added cool feature", res["summary"])
+
+        # 2. Untrusted URL is rejected, body SHA-256 fallback tested when URL is trusted
+        sess2 = mock.MagicMock()
+        sess2.get.return_value = _JsonResp(200, {
+            "tag_name": "v9.9.9",
+            "html_url": "https://github.com/bevzun/osu-map-downloader/releases/tag/v9.9.9",
+            "body": f"SHA-256: `{body_hex}`",
+            "assets": [
+                {
+                    "name": "OsuMapDownloader-evil.zip",
+                    "browser_download_url": "https://evil.example.com/OsuMapDownloader-evil.zip",
+                    "size": 1234,
+                },
+                {
+                    "name": "OsuMapDownloader-v9.9.9-win64.zip",
+                    "browser_download_url": "https://github.com/bevzun/osu-map-downloader/releases/download/v9.9.9/OsuMapDownloader-v9.9.9-win64.zip",
+                    "size": 2000000,
+                },
+            ],
+        })
+        with mock.patch.object(updater, "session", return_value=sess2):
+            res2 = updater.check_latest_release("0.3.0")
+        self.assertEqual(res2["asset_name"], "OsuMapDownloader-v9.9.9-win64.zip")
+        self.assertEqual(res2["sha256"], body_hex)
+
+    def test_start_install_hash_mismatch_and_valid_zip_apply(self):
+        import hashlib
+        import io
+        import zipfile
+        from core import updater
+
+        fake_exe_bytes = b"MZ" + b"\x90" * 1_100_000
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("OsuMapDownloader.exe", fake_exe_bytes)
+            zf.writestr("README.txt", b"Updated readme")
+        zip_bytes = zip_buf.getvalue()
+        good_sha = hashlib.sha256(zip_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_path = root / "appdata"
+            app_dir = root / "app"
+            data_path.mkdir()
+            app_dir.mkdir()
+            target_exe = app_dir / "OsuMapDownloader.exe"
+            target_exe.write_bytes(b"MZ" + b"0" * 100)
+
+            def fake_get(url, **kwargs):
+                return _FakeResponse(200, headers={"Content-Length": str(len(zip_bytes))}, chunks=[zip_bytes])
+
+            fake_sess = mock.MagicMock()
+            fake_sess.get.side_effect = fake_get
+
+            # 1. Hash mismatch aborts cleanly
+            u1 = updater.Updater()
+            u1._info = {
+                "ok": True,
+                "available": True,
+                "version": "9.9.9",
+                "asset_name": "OsuMapDownloader-v9.9.9-win64.zip",
+                "asset_url": f"{updater.ALLOWED_DOWNLOAD_PREFIX}v9.9.9/OsuMapDownloader-v9.9.9-win64.zip",
+                "asset_size": len(zip_bytes),
+                "sha256": "0" * 64,
+                "can_install": True,
+            }
+            with mock.patch.object(updater, "data_dir", return_value=data_path), \
+                 mock.patch.object(updater, "session", return_value=fake_sess):
+                self.assertEqual(u1.start_install(target_exe=target_exe), {"ok": True})
+                u1._thread.join(timeout=5)
+            self.assertEqual(u1.status()["state"], "error")
+            self.assertEqual(u1.status()["error"], "hash_mismatch")
+
+            # 2. Valid ZIP stages exe, builds apply_update.cmd, invokes detached Popen and callback
+            u2 = updater.Updater()
+            u2._info = dict(u1._info, sha256=good_sha)
+            exit_called = []
+            with mock.patch.object(updater, "data_dir", return_value=data_path), \
+                 mock.patch.object(updater, "session", return_value=fake_sess), \
+                 mock.patch("core.updater.subprocess.Popen") as m_popen:
+                res = u2.start_install(on_ready_to_exit=lambda: exit_called.append(True), target_exe=target_exe)
+                self.assertEqual(res, {"ok": True})
+                u2._thread.join(timeout=5)
+
+            self.assertEqual(u2.status()["state"], "applying")
+            self.assertEqual(exit_called, [True])
+            m_popen.assert_called_once()
+            cmd_path = data_path / "updates" / "apply_update.cmd"
+            self.assertTrue(cmd_path.is_file())
+            cmd_txt = cmd_path.read_text("utf-8")
+            self.assertIn("move /Y", cmd_txt)
+            self.assertIn(str(target_exe), cmd_txt)
+            self.assertTrue((data_path / "updates" / "staged" / "OsuMapDownloader.exe").is_file())
+
+    def test_dismiss_and_skip_version_banner_visibility(self):
+        from core import updater
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp) / "appdata"
+            data_path.mkdir()
+            with mock.patch.dict("os.environ", {"APPDATA": str(data_path)}), \
+                 mock.patch.object(main, "data_dir", return_value=data_path), \
+                 mock.patch.object(main.Library, "load_default", lambda self: None), \
+                 mock.patch.object(updater.Updater, "check_async"):
+                api = main.Api()
+                api._updater._info = {
+                    "ok": True, "available": True, "version": "0.4.0",
+                    "tag": "v0.4.0", "url": "https://github.com/bevzun/osu-map-downloader/releases/tag/v0.4.0",
+                    "summary": "New features", "can_install": False,
+                }
+                self.assertTrue(api.status()["update"]["banner_visible"])
+
+                # Skip version 0.4.0 -> persists & hides banner
+                api.dismiss_update(skip_version=True)
+                self.assertEqual(api.init()["skipped_version"], "0.4.0")
+                self.assertFalse(api.status()["update"]["banner_visible"])
+
+                # Newer version 0.5.0 re-shows banner even when 0.4.0 was skipped
+                api._updater._dismissed_session = False
+                api._updater._info["version"] = "0.5.0"
+                self.assertTrue(api.status()["update"]["banner_visible"])
 
 
 if __name__ == "__main__":

@@ -1867,6 +1867,61 @@ select {
   flex-wrap: wrap;
 }
 
+/* Floating update notification toast */
+.update-toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  width: 390px;
+  max-width: calc(100vw - 32px);
+  z-index: 80;
+  background: var(--surface);
+  border: 1px solid rgba(255, 102, 170, 0.45);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.upd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.upd-title {
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.small-x {
+  width: 26px;
+  height: 26px;
+  font-size: 13px;
+}
+
+.upd-summary {
+  margin: 0;
+  line-height: 1.4;
+}
+
+.upd-prog {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.upd-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 @media (max-width: 1040px) {
   .layout {
     grid-template-columns: 300px 1fr;

@@ -62,6 +62,8 @@ DEFAULTS = {
     "last_player": "",
     "filters": None,
     "auto_collection": False,
+    "check_updates": True,
+    "skipped_version": "",
 }
 
 

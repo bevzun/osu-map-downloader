@@ -284,6 +284,11 @@
         <span id="aboutMeta"></span>
         <button class="btn ghost small" id="btnOpenRepo" data-t="about_repo"></button>
       </div>
+      <label class="switch"><input type="checkbox" id="optCheckUpdates" checked><span></span><div><div data-t="upd_auto_check"></div></div></label>
+      <div class="row">
+        <button class="btn ghost small" id="btnCheckUpdates" data-t="upd_check_now"></button>
+        <span id="updCheckMsg" class="small"></span>
+      </div>
       <p class="small muted" id="aboutCopy"></p>
       <p class="small muted" data-t="about_license"></p>
     </section>
@@ -366,6 +371,26 @@
       <button class="btn primary" id="btnCreateCol" data-t="col_create_btn"></button>
       <span id="colMsg" class="small"></span>
     </div>
+  </div>
+</div>
+
+<!-- ============ UPDATE TOAST ============ -->
+<div class="update-toast hidden" id="updateBanner" role="status" aria-live="polite">
+  <div class="upd-head">
+    <div class="upd-title" id="updTitle"></div>
+    <button class="x small-x" id="btnUpdLater">✕</button>
+  </div>
+  <p class="small muted upd-summary" id="updSummary"></p>
+  <div id="updProgBox" class="upd-prog hidden">
+    <div class="bar thin"><div id="updBar"></div></div>
+    <div class="small muted" id="updProgText"></div>
+  </div>
+  <div id="updErr" class="small bad hidden"></div>
+  <div class="upd-actions">
+    <button class="btn primary small" id="btnUpdInstall" data-t="upd_install"></button>
+    <button class="btn ghost small" id="btnUpdGitHub" data-t="upd_github"></button>
+    <button class="btn ghost small hidden" id="btnUpdCancel" data-t="dl_cancel"></button>
+    <button class="link small" id="btnUpdSkip" data-t="upd_skip"></button>
   </div>
 </div>
 

@@ -22,6 +22,7 @@ from core.paths import APP_AUTHOR, APP_COPYRIGHT, APP_REPO_URL, APP_TITLE, APP_V
 from core.pp_calc import PPCalculator  # noqa: E402
 from core.settings import Settings  # noqa: E402
 from core.songs import scan_have  # noqa: E402
+from core.updater import Updater  # noqa: E402
 
 PLAYER_CACHE_HOURS = 24
 
@@ -56,6 +57,7 @@ class Api:
         self._style_thread: threading.Thread | None = None
         self._last_dl_ids: set[int] = set()
         self._auto_col_result: dict | None = None
+        self._updater = Updater()
         self._api_obj = None
         self._refresh_api()
         if not self._settings.get("songs_dir"):
@@ -68,6 +70,8 @@ class Api:
             self._start_local_style_scan()
         except Exception:
             traceback.print_exc()
+        if self._settings.get("check_updates", True):
+            self._updater.check_async(manual=False)
 
     # ---------------------------------------------------------- helpers
     def _refresh_api(self):
@@ -102,6 +106,8 @@ class Api:
             "last_player": self._settings.get("last_player", ""),
             "filters": self._settings.get("filters"),
             "auto_collection": bool(self._settings.get("auto_collection", False)),
+            "check_updates": bool(self._settings.get("check_updates", True)),
+            "skipped_version": self._settings.get("skipped_version", ""),
             "source": self._lib.source,
             "total_sets": len(self._lib.sets),
             "player_style": self._lib.player_style(),
@@ -115,6 +121,40 @@ class Api:
 
     def set_auto_collection(self, enabled):
         self._settings.set(auto_collection=bool(enabled))
+        return True
+
+    def set_check_updates(self, enabled):
+        self._settings.set(check_updates=bool(enabled))
+        return True
+
+    def check_updates(self):
+        self._updater.check_sync(manual=True)
+        return self._updater.status(self._settings.get("skipped_version", ""))
+
+    def dismiss_update(self, skip_version=False):
+        if skip_version:
+            st = self._updater.status(self._settings.get("skipped_version", ""))
+            if st.get("version"):
+                self._settings.set(skipped_version=st["version"])
+        self._updater.dismiss()
+        return True
+
+    def install_update(self):
+        def close_soon():
+            if self._window is None:
+                return
+            def _exit():
+                time.sleep(0.25)
+                try:
+                    self._window.destroy()
+                except Exception:
+                    pass
+            threading.Thread(target=_exit, daemon=True).start()
+
+        return self._updater.start_install(on_ready_to_exit=close_soon)
+
+    def cancel_update(self):
+        self._updater.cancel()
         return True
 
     def save_key(self, client_id, secret):
@@ -288,6 +328,7 @@ class Api:
             "download": self._dl.progress(),
             "auto_collection": self._auto_col_result,
             "last_dl_count": len(self._last_dl_ids),
+            "update": self._updater.status(self._settings.get("skipped_version", "")),
         }
 
     def analyze_styles(self, filters, sort="plays"):
@@ -436,6 +477,7 @@ def main():
         api.stop_sizes()
         api.stop_styles()
         api._dl.cancel()
+        api._updater.cancel()
         api._lib.stop_background()
         if api._style_thread and api._style_thread.is_alive():
             api._style_thread.join(timeout=3)
