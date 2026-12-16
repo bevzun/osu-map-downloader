@@ -339,7 +339,7 @@ class Api:
                     self._window.destroy()
                 except Exception:
                     pass
-                time.sleep(2.0)
+                time.sleep(1.5)
                 os._exit(0)
             threading.Thread(target=_exit, daemon=True).start()
 

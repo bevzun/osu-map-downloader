@@ -6,6 +6,15 @@ All notable changes to **osu! Map Downloader** are documented in this file.
 
 ---
 
+## [v0.4.5] — 2026-12-16
+
+### Fixed
+- **Zero-console GUI auto-updater via `wscript.exe` (`apply_update.vbs`):**
+  - Replaced `cmd.exe` + `powershell.exe` handoff with a pure GUI-subsystem Windows Script Host runner (`wscript.exe //B //Nologo`, UTF-16 encoded for full Unicode/Cyrillic path support), eliminating flashing or stuck dark console windows during self-updates.
+  - Stripped inherited `NUITKA_*` onefile environment variables and set clean working directories so the newly updated `.exe` relaunches reliably (`updates\last_update.log` diagnostics, tightened `1.5s` shutdown watchdog).
+
+---
+
 ## [v0.4.4] — 2026-12-16
 
 ### Added

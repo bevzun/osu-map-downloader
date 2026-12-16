@@ -45,6 +45,9 @@ def current_exe_path() -> Path | None:
     if sys.platform != "win32" or not is_compiled():
         return None
     candidates = []
+    onefile_bin = os.environ.get("NUITKA_ONEFILE_BINARY", "").strip()
+    if onefile_bin:
+        candidates.append(onefile_bin)
     if sys.argv and sys.argv[0]:
         candidates.append(sys.argv[0])
     if sys.executable:
@@ -227,6 +230,85 @@ def check_latest_release(current_version: str = APP_VERSION, timeout: float = 10
         "sha256": sha256,
         "can_install": can_self_update() and bool(asset_url),
     }
+
+
+def _clean_child_env() -> dict[str, str]:
+    """Strip Nuitka onefile env vars so a relaunched updated .exe starts cleanly."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("NUITKA_")}
+
+
+def _vbs_lit(val: Path | str) -> str:
+    return str(val).replace('"', '""')
+
+
+def build_apply_vbs_script(
+    staged_exe: Path,
+    target_exe: Path,
+    staged_readme: Path | None = None,
+    log_path: Path | None = None,
+) -> str:
+    """Build a pure-GUI Windows Script Host (.vbs) updater (zero console windows)."""
+    lines = [
+        'Set fso = CreateObject("Scripting.FileSystemObject")',
+        'Set sh = CreateObject("WScript.Shell")',
+        "moved = False",
+        'lastErr = ""',
+        "For i = 1 To 60",
+        "  On Error Resume Next",
+        "  Err.Clear",
+        f'  fso.CopyFile "{_vbs_lit(staged_exe)}", "{_vbs_lit(target_exe)}", True',
+        "  If Err.Number = 0 Then",
+        "    moved = True",
+        "    On Error GoTo 0",
+        "    Exit For",
+        "  End If",
+        '  lastErr = Err.Number & ": " & Err.Description',
+        "  On Error GoTo 0",
+        "  WScript.Sleep 500",
+        "Next",
+    ]
+    if log_path is not None:
+        lines.extend([
+            "On Error Resume Next",
+            f'Set lf = fso.CreateTextFile("{_vbs_lit(log_path)}", True, True)',
+            'lf.WriteLine "moved=" & CStr(moved) & " tries=" & CStr(i) & " err=" & lastErr',
+            "lf.Close",
+            "On Error GoTo 0",
+        ])
+    lines.extend([
+        "If moved Then",
+        "  On Error Resume Next",
+    ])
+    if staged_readme is not None:
+        target_readme = target_exe.with_name("README.txt")
+        lines.extend([
+            f'  If fso.FileExists("{_vbs_lit(target_readme)}") Then',
+            f'    fso.CopyFile "{_vbs_lit(staged_readme)}", "{_vbs_lit(target_readme)}", True',
+            "  End If",
+        ])
+    lines.extend([
+        f'  sh.CurrentDirectory = "{_vbs_lit(target_exe.parent)}"',
+        f'  sh.Run Chr(34) & "{_vbs_lit(target_exe)}" & Chr(34), 1, False',
+        "  On Error GoTo 0",
+        "End If",
+        "On Error Resume Next",
+        f'If fso.FolderExists("{_vbs_lit(staged_exe.parent)}") Then',
+        f'  fso.DeleteFolder "{_vbs_lit(staged_exe.parent)}", True',
+        "End If",
+        "fso.DeleteFile WScript.ScriptFullName, True",
+        "On Error GoTo 0",
+    ])
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _find_wscript_exe() -> str | None:
+    if sys.platform != "win32":
+        return None
+    sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    cand = Path(sys_root) / "System32" / "wscript.exe"
+    if cand.is_file():
+        return str(cand)
+    return shutil.which("wscript.exe")
 
 
 def build_apply_script(
@@ -432,33 +514,61 @@ class Updater:
                     self._fail("bad_package")
                     return
 
-            pids = [os.getpid()]
-            parent_env = os.environ.get("NUITKA_ONEFILE_PARENT", "").strip()
-            if parent_env.isdigit() and int(parent_env) not in pids:
-                pids.append(int(parent_env))
-
-            cmd_path = updates_dir / "apply_update.cmd"
-            cmd_path.write_text(
-                build_apply_script(staged_exe, target, pids, staged_readme=staged_readme),
-                encoding="utf-8",
-            )
-
-            popen_kwargs: dict = {
-                "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
-                "close_fds": True,
-            }
-            if sys.platform == "win32":
-                si = subprocess.STARTUPINFO()
-                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                si.wShowWindow = 0
-                popen_kwargs["startupinfo"] = si
-                popen_kwargs["creationflags"] = (
-                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            child_env = _clean_child_env()
+            wscript_exe = _find_wscript_exe()
+            if wscript_exe:
+                vbs_path = updates_dir / "apply_update.vbs"
+                log_path = updates_dir / "last_update.log"
+                vbs_path.write_text(
+                    build_apply_vbs_script(
+                        staged_exe,
+                        target,
+                        staged_readme=staged_readme,
+                        log_path=log_path,
+                    ),
+                    encoding="utf-16",
                 )
-            subprocess.Popen(["cmd.exe", "/c", str(cmd_path)], **popen_kwargs)
+                popen_kwargs: dict = {
+                    "env": child_env,
+                    "cwd": str(updates_dir),
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                    "close_fds": True,
+                }
+                if sys.platform == "win32":
+                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                subprocess.Popen([wscript_exe, "//B", "//Nologo", str(vbs_path)], **popen_kwargs)
+            else:
+                pids = [os.getpid()]
+                parent_env = os.environ.get("NUITKA_ONEFILE_PARENT", "").strip()
+                if parent_env.isdigit() and int(parent_env) not in pids:
+                    pids.append(int(parent_env))
+
+                cmd_path = updates_dir / "apply_update.cmd"
+                cmd_path.write_text(
+                    build_apply_script(staged_exe, target, pids, staged_readme=staged_readme),
+                    encoding="utf-8",
+                )
+
+                popen_kwargs = {
+                    "env": child_env,
+                    "cwd": str(updates_dir),
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                    "close_fds": True,
+                }
+                if sys.platform == "win32":
+                    si = subprocess.STARTUPINFO()
+                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    si.wShowWindow = 0
+                    popen_kwargs["startupinfo"] = si
+                    popen_kwargs["creationflags"] = (
+                        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    )
+                subprocess.Popen(["cmd.exe", "/c", str(cmd_path)], **popen_kwargs)
 
             with self._lock:
                 self._state = "applying"

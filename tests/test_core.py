@@ -1417,12 +1417,13 @@ class TestUpdater(unittest.TestCase):
             self.assertEqual(u1.status()["state"], "error")
             self.assertEqual(u1.status()["error"], "hash_mismatch")
 
-            # 2. Valid ZIP stages exe, builds apply_update.cmd, invokes silent Popen and callback
+            # 2. Valid ZIP stages exe, builds pure-GUI apply_update.vbs, strips NUITKA_* env, and invokes wscript.exe
             u2 = updater.Updater()
             u2._info = dict(u1._info, sha256=good_sha)
             exit_called = []
             with mock.patch.object(updater, "data_dir", return_value=data_path), \
                  mock.patch.object(updater, "session", return_value=fake_sess), \
+                 mock.patch.dict("os.environ", {"NUITKA_ONEFILE_PARENT": "9999", "NUITKA_ONEFILE_DIRECTORY": "C:\\tmp"}), \
                  mock.patch("core.updater.subprocess.Popen") as m_popen:
                 res = u2.start_install(on_ready_to_exit=lambda: exit_called.append(True), target_exe=target_exe)
                 self.assertEqual(res, {"ok": True})
@@ -1431,43 +1432,58 @@ class TestUpdater(unittest.TestCase):
             self.assertEqual(u2.status()["state"], "applying")
             self.assertEqual(exit_called, [True])
             m_popen.assert_called_once()
+            popen_args = m_popen.call_args.args[0]
             popen_kw = m_popen.call_args.kwargs
             self.assertEqual(popen_kw.get("stdin"), updater.subprocess.DEVNULL)
             self.assertEqual(popen_kw.get("stdout"), updater.subprocess.DEVNULL)
             self.assertEqual(popen_kw.get("stderr"), updater.subprocess.DEVNULL)
+            self.assertEqual(popen_kw.get("cwd"), str(data_path / "updates"))
+            child_env = popen_kw.get("env") or {}
+            self.assertFalse(any(k.upper().startswith("NUITKA_") for k in child_env))
             if sys.platform == "win32":
-                cflags = popen_kw.get("creationflags", 0)
-                self.assertTrue(cflags & getattr(updater.subprocess, "CREATE_NO_WINDOW", 0))
-                self.assertFalse(cflags & getattr(updater.subprocess, "DETACHED_PROCESS", 0))
-                si = popen_kw.get("startupinfo")
-                self.assertIsNotNone(si)
-                self.assertEqual(si.wShowWindow, 0)
-            cmd_path = data_path / "updates" / "apply_update.cmd"
-            self.assertTrue(cmd_path.is_file())
-            cmd_txt = cmd_path.read_text("utf-8")
-            self.assertIn("move /Y", cmd_txt)
-            self.assertIn("Start-Sleep -Milliseconds 500", cmd_txt)
-            self.assertIn('start "" /D', cmd_txt)
-            self.assertNotIn("tasklist", cmd_txt)
-            self.assertNotIn("find ", cmd_txt)
-            self.assertNotIn("timeout ", cmd_txt)
-            self.assertIn(str(target_exe), cmd_txt)
+                self.assertIn("wscript.exe", popen_args[0].lower())
+                self.assertEqual(popen_args[1:3], ["//B", "//Nologo"])
+                vbs_path = data_path / "updates" / "apply_update.vbs"
+                self.assertTrue(vbs_path.is_file())
+                vbs_txt = vbs_path.read_text("utf-16")
+                self.assertIn("fso.CopyFile", vbs_txt)
+                self.assertIn("WScript.Sleep 500", vbs_txt)
+                self.assertIn("sh.Run", vbs_txt)
+                self.assertIn(str(target_exe), vbs_txt)
             self.assertTrue((data_path / "updates" / "staged" / "OsuMapDownloader.exe").is_file())
 
-    def test_apply_update_cmd_executes_without_hanging(self):
+    def test_apply_update_vbs_executes_without_hanging(self):
         if sys.platform != "win32":
-            self.skipTest("Windows batch script test")
-        import os
+            self.skipTest("Windows Script Host test")
         import subprocess
         import threading
         from core import updater
 
+        wscript_exe = updater._find_wscript_exe()
+        if not wscript_exe:
+            self.skipTest("wscript.exe not available")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            app_dir = root / "app"
-            staged_dir = root / "staged"
+            # Probe WSH using a tiny .vbs (in restricted app-container sandboxes WSH fails loading HKCU settings)
+            probe_vbs = root / "probe.vbs"
+            probe_vbs.write_text("WScript.Quit 0\r\n", encoding="utf-16")
+            cscript_exe = str(Path(wscript_exe).with_name("cscript.exe"))
+            probe = subprocess.run(
+                [cscript_exe, "//B", "//Nologo", str(probe_vbs)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if probe.returncode != 0:
+                self.skipTest("Windows Script Host disabled/sandboxed in this environment")
+
+            # Test Unicode (Cyrillic) + spaces path to mirror real Windows Desktop/OneDrive locations
+            app_dir = root / "тест папка"
+            updates_dir = root / "updates"
+            staged_dir = updates_dir / "staged"
             app_dir.mkdir()
-            staged_dir.mkdir()
+            staged_dir.mkdir(parents=True)
 
             marker = app_dir / "relaunched.txt"
             target_cmd = app_dir / "run_app.cmd"
@@ -1476,37 +1492,38 @@ class TestUpdater(unittest.TestCase):
             target_readme.write_text("old readme", encoding="utf-8")
 
             staged_cmd = staged_dir / "run_app.cmd"
-            staged_cmd.write_text(f'@echo off\r\necho ok>"{marker}"\r\nexit\r\n', encoding="utf-8")
+            staged_cmd.write_text(f'@echo off\r\nchcp 65001 >nul\r\necho ok>"{marker}"\r\nexit\r\n', encoding="utf-8")
             staged_readme = staged_dir / "README.txt"
-            staged_readme.write_text("new readme v0.4.3", encoding="utf-8")
+            staged_readme.write_text("new readme v0.4.5", encoding="utf-8")
 
-            apply_cmd = root / "apply_update.cmd"
-            apply_cmd.write_text(
-                updater.build_apply_script(staged_cmd, target_cmd, [os.getpid()], staged_readme=staged_readme),
-                encoding="utf-8",
+            log_path = updates_dir / "last_update.log"
+            apply_vbs = updates_dir / "apply_update.vbs"
+            apply_vbs.write_text(
+                updater.build_apply_vbs_script(
+                    staged_cmd,
+                    target_cmd,
+                    staged_readme=staged_readme,
+                    log_path=log_path,
+                ),
+                encoding="utf-16",
             )
 
-            # Hold target_cmd open briefly so move /Y must retry cleanly, then release
+            # Hold target_cmd open briefly so CopyFile must retry cleanly across WScript.Sleep 500, then release
             lock_fh = open(target_cmd, "rb")
             releaser = threading.Timer(0.6, lock_fh.close)
             releaser.start()
             try:
-                si = subprocess.STARTUPINFO()
-                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                si.wShowWindow = 0
                 proc = subprocess.Popen(
-                    ["cmd.exe", "/c", str(apply_cmd)],
+                    [wscript_exe, "//B", "//Nologo", str(apply_vbs)],
+                    env=updater._clean_child_env(),
+                    cwd=str(updates_dir),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    startupinfo=si,
-                    creationflags=(
-                        getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                    ),
+                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
                     close_fds=True,
                 )
-                rc = proc.wait(timeout=8)
+                rc = proc.wait(timeout=10)
                 self.assertEqual(rc, 0)
             finally:
                 releaser.cancel()
@@ -1516,14 +1533,16 @@ class TestUpdater(unittest.TestCase):
                     pass
 
             for _ in range(30):
-                if marker.is_file() and not staged_dir.exists():
+                if marker.is_file() and not staged_dir.exists() and not apply_vbs.exists():
                     break
                 time.sleep(0.1)
 
             self.assertTrue(marker.is_file(), "Target app was not relaunched")
-            self.assertEqual(target_readme.read_text("utf-8"), "new readme v0.4.3")
+            self.assertEqual(target_readme.read_text("utf-8"), "new readme v0.4.5")
             self.assertFalse(staged_dir.exists())
-            self.assertFalse(apply_cmd.exists())
+            self.assertFalse(apply_vbs.exists())
+            self.assertTrue(log_path.is_file())
+            self.assertIn("moved=True", log_path.read_text("utf-16"))
             time.sleep(0.2)
 
     def test_dismiss_and_skip_version_banner_visibility(self):
