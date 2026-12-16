@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,55 +43,58 @@ def build_nuitka() -> Path:
     if not default_list.is_file():
         raise FileNotFoundError(f"Missing default list: {default_list}")
 
-    nuitka_out = BUILD / f"nuitka_{APP_VERSION}"
-    shutil.rmtree(nuitka_out, ignore_errors=True)
-    nuitka_out.mkdir(parents=True, exist_ok=True)
+    BUILD.mkdir(parents=True, exist_ok=True)
+    nuitka_out = Path(tempfile.mkdtemp(prefix=f"nuitka_{APP_VERSION}_", dir=BUILD))
     DIST.mkdir(parents=True, exist_ok=True)
-
-    build_web_bundle.write_embedded_module()
-    try:
-        env = os.environ.copy()
-        prev_pp = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{APP}{os.pathsep}{prev_pp}" if prev_pp else str(APP)
-
-        cmd = [
-            sys.executable, "-m", "nuitka",
-            "--onefile",
-            "--windows-console-mode=disable",
-            "--assume-yes-for-downloads",
-            f"--windows-icon-from-ico={icon}",
-            f"--company-name={APP_AUTHOR}",
-            f"--product-name={APP_TITLE}",
-            f"--file-version={APP_VERSION}.0",
-            f"--product-version={APP_VERSION}.0",
-            "--file-description=osu! Map Downloader - Download played beatmaps from any osu! profile",
-            f"--copyright={APP_COPYRIGHT}",
-            f"--output-dir={nuitka_out}",
-            "--output-filename=OsuMapDownloader.exe",
-            f"--include-data-files={default_list}=data/default_list.json.gz",
-            "--include-package=core",
-            "--include-package=pythonnet",
-            "--include-package=clr_loader",
-            "--include-package=rosu_pp_py",
-            "--include-package-data=webview",
-            "--include-package-data=pythonnet",
-            "--include-package-data=clr_loader",
-            "--include-package-data=rosu_pp_py",
-            "--nofollow-import-to=tests",
-            "--nofollow-import-to=tools",
-            str(APP / "main.py"),
-        ]
-        print("Running:", " ".join(cmd))
-        subprocess.run(cmd, check=True, cwd=str(ROOT), env=env)
-    finally:
-        build_web_bundle.clean_embedded_module()
-
-    built = nuitka_out / "OsuMapDownloader.exe"
-    if not built.is_file():
-        raise FileNotFoundError(f"Expected Nuitka output missing: {built}")
-
     exe = DIST / "OsuMapDownloader.exe"
-    shutil.copy2(built, exe)
+
+    try:
+        build_web_bundle.write_embedded_module()
+        try:
+            env = os.environ.copy()
+            prev_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{APP}{os.pathsep}{prev_pp}" if prev_pp else str(APP)
+
+            cmd = [
+                sys.executable, "-m", "nuitka",
+                "--onefile",
+                "--windows-console-mode=disable",
+                "--assume-yes-for-downloads",
+                f"--windows-icon-from-ico={icon}",
+                f"--company-name={APP_AUTHOR}",
+                f"--product-name={APP_TITLE}",
+                f"--file-version={APP_VERSION}.0",
+                f"--product-version={APP_VERSION}.0",
+                "--file-description=osu! Map Downloader - Download played beatmaps from any osu! profile",
+                f"--copyright={APP_COPYRIGHT}",
+                f"--output-dir={nuitka_out}",
+                "--output-filename=OsuMapDownloader.exe",
+                f"--include-data-files={default_list}=data/default_list.json.gz",
+                "--include-package=core",
+                "--include-package=pythonnet",
+                "--include-package=clr_loader",
+                "--include-package=rosu_pp_py",
+                "--include-package-data=webview",
+                "--include-package-data=pythonnet",
+                "--include-package-data=clr_loader",
+                "--include-package-data=rosu_pp_py",
+                "--nofollow-import-to=tests",
+                "--nofollow-import-to=tools",
+                str(APP / "main.py"),
+            ]
+            print("Running:", " ".join(cmd))
+            subprocess.run(cmd, check=True, cwd=str(ROOT), env=env)
+        finally:
+            build_web_bundle.clean_embedded_module()
+
+        built = nuitka_out / "OsuMapDownloader.exe"
+        if not built.is_file():
+            raise FileNotFoundError(f"Expected Nuitka output missing: {built}")
+
+        shutil.copy2(built, exe)
+    finally:
+        shutil.rmtree(nuitka_out, ignore_errors=True)
+
     verify_binary(exe)
     print(f"Built {exe} ({exe.stat().st_size / (1024 * 1024):.1f} MB)")
     return exe

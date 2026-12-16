@@ -16,7 +16,7 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import main  # noqa: E402
-from core import downloader, library, net, osu_api, pp_calc, songs, style_calc  # noqa: E402
+from core import downloader, library, net, osu_api, paths, pp_calc, songs, style_calc  # noqa: E402
 
 
 def _f(**kw) -> dict:
@@ -860,6 +860,81 @@ class TestMainApi(unittest.TestCase):
              mock.patch.object(self.api._dl, "queued_ids", return_value={103, 104}):
             res_empty = self.api.enqueue_download(_f())
         self.assertEqual(res_empty, {"ok": False, "error": "already_queued"})
+
+    def test_open_in_osu_copies_title_and_focuses_or_launches_stable(self):
+        self.assertEqual(self.api.open_in_osu("bad", None), {"ok": False, "error": "invalid_id"})
+        self.assertEqual(self.api.open_in_osu(0, 0), {"ok": False, "error": "invalid_id"})
+        self.assertEqual(self.api.open_in_osu(999999, None), {"ok": False, "error": "not_found"})
+
+        self.api._lib.sets[123] = {
+            "id": 123,
+            "title": "Song Title",
+            "artist": "Artist Name",
+            "creator": "Mapper",
+            "diffs": [{"id": 4567, "v": "Insane"}],
+        }
+
+        with mock.patch("main._copy_text_to_clipboard", return_value=True) as m_clip, \
+             mock.patch("main._focus_osu_stable_window", return_value=True) as m_focus, \
+             mock.patch("main._launch_osu_stable", return_value=True) as m_launch:
+            res_set = self.api.open_in_osu(123, None)
+            res_diff = self.api.open_in_osu(123, 4567)
+
+        self.assertEqual(
+            res_set,
+            {"ok": True, "query": "Song Title", "copied": True, "focused": True, "launched": False},
+        )
+        self.assertEqual(
+            res_diff,
+            {"ok": True, "query": "Song Title Insane", "copied": True, "focused": True, "launched": False},
+        )
+        self.assertEqual([c.args[0] for c in m_clip.call_args_list], ["Song Title", "Song Title Insane"])
+        self.assertEqual(m_focus.call_count, 2)
+        m_launch.assert_not_called()
+
+        with mock.patch("main._copy_text_to_clipboard", return_value=True), \
+             mock.patch("main._focus_osu_stable_window", return_value=False), \
+             mock.patch("main._launch_osu_stable", return_value=True) as m_launch2:
+            res_launched = self.api.open_in_osu(123, None)
+        self.assertEqual(
+            res_launched,
+            {"ok": True, "query": "Song Title", "copied": True, "focused": False, "launched": True},
+        )
+        m_launch2.assert_called_once()
+
+    def test_detect_osu_stable_exe_skips_lazer(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stable_dir = root / "osu!"
+            stable_songs = stable_dir / "Songs"
+            stable_songs.mkdir(parents=True)
+            stable_exe = stable_dir / "osu!.exe"
+            stable_exe.write_bytes(b"MZ")
+
+            lazer_dir = root / "mygame"
+            lazer_songs = lazer_dir / "Songs"
+            lazer_songs.mkdir(parents=True)
+            lazer_exe = lazer_dir / "osu!.exe"
+            lazer_exe.write_bytes(b"MZ")
+            (lazer_dir / "osu.Game.dll").write_bytes(b"MZ")
+
+            self.assertFalse(paths._is_osu_lazer_dir(stable_dir))
+            self.assertTrue(paths._is_osu_lazer_dir(lazer_dir))
+
+            orig_is_file = Path.is_file
+
+            def _scoped_is_file(p: Path) -> bool:
+                try:
+                    p.resolve().relative_to(root.resolve())
+                except ValueError:
+                    return False
+                return orig_is_file(p)
+
+            with mock.patch.object(paths, "_osu_dir_from_registry", return_value=None), \
+                 mock.patch.dict(paths.os.environ, {}, clear=True), \
+                 mock.patch.object(Path, "is_file", _scoped_is_file):
+                self.assertEqual(paths.detect_osu_stable_exe(stable_songs), stable_exe)
+                self.assertIsNone(paths.detect_osu_stable_exe(lazer_songs))
 
 
 class TestPPCalculator(unittest.TestCase):

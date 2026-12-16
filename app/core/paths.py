@@ -7,7 +7,7 @@ from pathlib import Path
 
 APP_NAME = "OsuMapDownloader"
 APP_TITLE = "osu! Map Downloader"
-APP_VERSION = "0.4.5"
+APP_VERSION = "0.4.6"
 APP_AUTHOR = "bevzun"
 APP_REPO_URL = "https://github.com/bevzun/osu-map-downloader"
 APP_CHANGELOG_URLS = {
@@ -72,5 +72,30 @@ def detect_songs_dir() -> Path | None:
         candidates.append(Path(f"{drive}:/Games/osu!/Songs"))
     for c in candidates:
         if c.is_dir():
+            return c
+    return None
+
+
+def _is_osu_lazer_dir(d: Path) -> bool:
+    """Return True when a directory belongs to osu!lazer rather than osu! stable."""
+    return "lazer" in str(d).lower() or (d / "osu.Game.dll").is_file()
+
+
+def detect_osu_stable_exe(songs_dir: str | Path | None = None) -> Path | None:
+    """Locate osu!.exe for osu! (stable), skipping any osu!lazer installation."""
+    candidates: list[Path] = []
+    if songs_dir:
+        candidates.append(Path(songs_dir).parent / "osu!.exe")
+    reg = _osu_dir_from_registry()
+    if reg:
+        candidates.append(reg / "osu!.exe")
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(Path(local) / "osu!" / "osu!.exe")
+    for drive in "CDEFG":
+        candidates.append(Path(f"{drive}:/osu!/osu!.exe"))
+        candidates.append(Path(f"{drive}:/Games/osu!/osu!.exe"))
+    for c in candidates:
+        if c.is_file() and not _is_osu_lazer_dir(c.parent):
             return c
     return None

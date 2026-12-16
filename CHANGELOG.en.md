@@ -6,6 +6,15 @@ All notable changes to **osu! Map Downloader** are documented in this file.
 
 ---
 
+## [v0.4.6] — 2026-12-16
+
+### Added
+- **Quick jump to installed maps in osu! (stable):**
+  - Added a **`▶ In osu!`** button on already-downloaded map cards (and a compact **`▶`** button on each expanded difficulty).
+  - Clicking copies the map title (or `title + diff`) to the clipboard and focuses the running **osu! (stable)** window (or launches `osu!.exe` if not running, skipping osu!lazer) — press `Ctrl+V` in Song Select to jump straight to the map.
+
+---
+
 ## [v0.4.5] — 2026-12-16
 
 ### Fixed

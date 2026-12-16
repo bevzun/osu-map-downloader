@@ -1,9 +1,11 @@
 """osu! Map Downloader: desktop entry point (pywebview window + Python API for the web UI)."""
 from __future__ import annotations
 
+import ctypes
 import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -37,6 +39,7 @@ from core.paths import (  # noqa: E402
     APP_TITLE,
     APP_VERSION,
     data_dir,
+    detect_osu_stable_exe,
     detect_songs_dir,
     is_compiled,
     resource_dir,
@@ -47,6 +50,216 @@ from core.songs import scan_have  # noqa: E402
 from core.updater import Updater  # noqa: E402
 
 _SET_ID_DIR_RE = re.compile(r"^(\d+)(?:\s|$)")
+
+
+def _copy_text_to_clipboard(text: str) -> bool:
+    """Copy Unicode text to the Windows clipboard using safe 64-bit ctypes calls."""
+    if sys.platform != "win32":
+        return False
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+
+    opened = False
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.03)
+    if not opened:
+        return False
+    try:
+        if not user32.EmptyClipboard():
+            return False
+        raw = (str(text) + "\0").encode("utf-16-le")
+        hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
+        if not hmem:
+            return False
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            kernel32.GlobalFree(hmem)
+            return False
+        try:
+            ctypes.memmove(ptr, raw, len(raw))
+        finally:
+            kernel32.GlobalUnlock(hmem)
+        if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+            kernel32.GlobalFree(hmem)
+            return False
+        return True
+    finally:
+        user32.CloseClipboard()
+
+
+def _is_osu_stable_exe_path(exe_path: Path) -> bool:
+    """Return True when exe_path points to osu! stable rather than osu!lazer."""
+    return (
+        exe_path.name.lower() == "osu!.exe"
+        and "lazer" not in str(exe_path).lower()
+        and not (exe_path.parent / "osu.Game.dll").is_file()
+    )
+
+
+def _focus_osu_stable_window() -> bool:
+    """Restore (if minimized) and bring the running osu! (stable) window to the foreground."""
+    if sys.platform != "win32":
+        return False
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    ENUM_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [ENUM_CB, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.GetCurrentThreadId.argtypes = []
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    GW_OWNER = 4
+    SW_SHOW = 5
+    SW_RESTORE = 9
+    target_hwnd: list[int] = []
+
+    def _cb(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        if user32.GetWindow(hwnd, GW_OWNER):
+            return True
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return True
+        hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not hproc:
+            return True
+        try:
+            buf = ctypes.create_unicode_buffer(520)
+            size = wintypes.DWORD(len(buf))
+            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                if _is_osu_stable_exe_path(Path(buf.value)):
+                    target_hwnd.append(hwnd)
+                    return False
+        finally:
+            kernel32.CloseHandle(hproc)
+        return True
+
+    user32.EnumWindows(ENUM_CB(_cb), 0)
+    if not target_hwnd:
+        return False
+    hwnd = target_hwnd[0]
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    user32.BringWindowToTop(hwnd)
+    ok = bool(user32.SetForegroundWindow(hwnd))
+    if not ok:
+        fg_hwnd = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+        target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        attached_fg = False
+        attached_target = False
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            if target_tid and target_tid != cur_tid and target_tid != fg_tid:
+                attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+            user32.ShowWindow(hwnd, SW_RESTORE if user32.IsIconic(hwnd) else SW_SHOW)
+            user32.BringWindowToTop(hwnd)
+            ok = bool(user32.SetForegroundWindow(hwnd))
+        finally:
+            if attached_target:
+                user32.AttachThreadInput(cur_tid, target_tid, False)
+            if attached_fg:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+    return bool(ok)
+
+
+def _launch_osu_stable(songs_dir: str | None) -> bool:
+    """Launch osu!.exe (stable) when it is not already running."""
+    if sys.platform != "win32":
+        return False
+    exe = detect_osu_stable_exe(songs_dir)
+    if exe is None:
+        return False
+    try:
+        subprocess.Popen([str(exe)], cwd=str(exe.parent), close_fds=True)
+        return True
+    except OSError:
+        return False
+
+
+def _build_osu_search_query(set_obj: dict, beatmap_id: int = 0) -> str:
+    """Build a concise osu! Song Select search string for a map title or specific diff."""
+    title = str(set_obj.get("title") or "").strip()
+    artist = str(set_obj.get("artist") or "").strip()
+    base = re.sub(r"\s+", " ", title or artist).strip()
+    if not base:
+        return ""
+    if beatmap_id > 0:
+        diff_ver = ""
+        for d in set_obj.get("diffs") or []:
+            try:
+                if int(d.get("id") or 0) == beatmap_id:
+                    diff_ver = re.sub(r"\s+", " ", str(d.get("v") or "")).strip()
+                    break
+            except (TypeError, ValueError):
+                continue
+        if diff_ver and diff_ver.lower() not in base.lower():
+            return re.sub(r"\s+", " ", f"{base} {diff_ver}").strip()
+    return base
 
 
 def _index_songs_dirs(songs_dir: str | None) -> dict[int, list[Path]]:
@@ -394,6 +607,38 @@ class Api:
     def open_url(self, url):
         if str(url).startswith(("https://osu.ppy.sh/", "https://osu.direct/", "https://github.com/", "https://www.youtube.com/")):
             webbrowser.open(url)
+
+    def open_in_osu(self, set_id, beatmap_id=None):
+        """Copy the map title (and optional diff name) and focus or launch osu! stable."""
+        try:
+            sid = int(set_id or 0)
+            bid = int(beatmap_id or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "invalid_id"}
+        if sid <= 0:
+            return {"ok": False, "error": "invalid_id"}
+        with self._lib.lock:
+            set_obj = self._lib.sets.get(sid)
+            if set_obj is None:
+                return {"ok": False, "error": "not_found"}
+            snap = {
+                "title": set_obj.get("title", ""),
+                "artist": set_obj.get("artist", ""),
+                "diffs": [dict(d) for d in set_obj.get("diffs") or []],
+            }
+        query = _build_osu_search_query(snap, bid)
+        if not query:
+            return {"ok": False, "error": "not_found"}
+        copied = _copy_text_to_clipboard(query)
+        focused = _focus_osu_stable_window()
+        launched = False if focused else _launch_osu_stable(self._songs_dir())
+        return {
+            "ok": copied,
+            "query": query,
+            "copied": copied,
+            "focused": focused,
+            "launched": launched,
+        }
 
     def open_folder(self):
         d = self._songs_dir()
