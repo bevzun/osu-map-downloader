@@ -1106,6 +1106,14 @@
     loadSetDetails(item.id);
   }
 
+  function pickBestDiffId(item) {
+    const diffs = item.diffs || [];
+    for (const d of diffs) {
+      if (d && d.id) return d.id;
+    }
+    return null;
+  }
+
   function renderDiffPanel(panel, item, entry) {
     panel.innerHTML = "";
     const activeMods = entry.mods !== null ? entry.mods : state.mods;
@@ -1246,6 +1254,30 @@
         dp.className = "diff-p-badge";
         dp.textContent = `${d.p}×`;
         titleRow.appendChild(dp);
+      }
+
+      if (item.have && d.id) {
+        const osuDiffBtn = document.createElement("button");
+        osuDiffBtn.type = "button";
+        osuDiffBtn.className = "diff-osu-btn";
+        osuDiffBtn.textContent = "▶";
+        osuDiffBtn.title = t("open_in_osu_hint");
+        osuDiffBtn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          if (api() && typeof api().open_in_osu === "function") {
+            const res = await api().open_in_osu(item.id, d.id);
+            if (res && res.ok) {
+              osuDiffBtn.textContent = "✔";
+              osuDiffBtn.classList.add("copied");
+              clearTimeout(osuDiffBtn._t);
+              osuDiffBtn._t = setTimeout(() => {
+                osuDiffBtn.textContent = "▶";
+                osuDiffBtn.classList.remove("copied");
+              }, 1500);
+            }
+          }
+        });
+        titleRow.appendChild(osuDiffBtn);
       }
 
       const stats = document.createElement("div");
@@ -1390,6 +1422,43 @@
     sz.className = "map-size";
     sz.textContent = `${item.size_exact ? "" : t("approx") + " "}${formatBytes(item.size)}`;
     badges.appendChild(sz);
+
+    if (item.have) {
+      const osuBtn = document.createElement("button");
+      osuBtn.type = "button";
+      osuBtn.className = "open-osu-btn";
+      osuBtn.textContent = `▶ ${t("open_in_osu")}`;
+      osuBtn.title = t("open_in_osu_hint");
+      osuBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (api() && typeof api().open_in_osu === "function") {
+          const res = await api().open_in_osu(item.id, null);
+          if (res && res.ok) {
+            osuBtn.textContent = `✔ ${t("open_in_osu_copied")}`;
+            osuBtn.classList.add("copied");
+            clearTimeout(osuBtn._t);
+            osuBtn._t = setTimeout(() => {
+              osuBtn.textContent = `▶ ${t("open_in_osu")}`;
+              osuBtn.classList.remove("copied");
+            }, 1800);
+          }
+        }
+      });
+      badges.appendChild(osuBtn);
+
+      const lazerBtn = document.createElement("button");
+      lazerBtn.type = "button";
+      lazerBtn.className = "open-lazer-btn";
+      lazerBtn.textContent = t("open_in_lazer");
+      lazerBtn.title = t("open_in_lazer_hint");
+      lazerBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (api() && typeof api().open_in_lazer === "function") {
+          api().open_in_lazer(item.id, pickBestDiffId(item));
+        }
+      });
+      badges.appendChild(lazerBtn);
+    }
 
     const expBtn = document.createElement("button");
     expBtn.type = "button";

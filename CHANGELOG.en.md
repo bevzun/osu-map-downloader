@@ -6,6 +6,15 @@ All notable changes to **osu! Map Downloader** are documented in this file.
 
 ---
 
+## [v0.4.6] — 2026-12-16
+
+### Added
+- **Quick jump to installed maps in osu! and osu!lazer ("Already have" tab):**
+  - **«▶ In osu!»** button on installed map cards (and per-difficulty **«▶»** button in the expanded list) copies an exact Song Select search query to the clipboard and focuses the running `osu!.exe` window — just press `Ctrl+V` in Song Select.
+  - Dedicated **«Open in Lazer»** button opens the map directly in `osu!lazer` via `osu://b/<id>` (`osu://s/<id>`).
+
+---
+
 ## [v0.4.5] — 2026-12-16
 
 ### Fixed

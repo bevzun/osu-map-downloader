@@ -861,6 +861,54 @@ class TestMainApi(unittest.TestCase):
             res_empty = self.api.enqueue_download(_f())
         self.assertEqual(res_empty, {"ok": False, "error": "already_queued"})
 
+    def test_open_in_osu_clipboard_and_lazer_protocol(self):
+        self.assertEqual(self.api.open_in_osu("bad", None), {"ok": False, "error": "invalid_id"})
+        self.assertEqual(self.api.open_in_osu(0, 0), {"ok": False, "error": "invalid_id"})
+        self.assertEqual(self.api.open_in_osu(999999, None), {"ok": False, "error": "not_found"})
+
+        self.api._lib.sets[123] = {
+            "id": 123,
+            "title": "Song Title",
+            "artist": "Artist Name",
+            "creator": "Mapper",
+            "diffs": [{"id": 4567, "v": "Insane"}],
+        }
+
+        with mock.patch("main._copy_text_to_clipboard", return_value=True) as m_clip, \
+             mock.patch("main._focus_osu_window", return_value=True) as m_focus:
+            res_set = self.api.open_in_osu(123, None)
+            res_diff = self.api.open_in_osu(123, 4567)
+
+        self.assertEqual(
+            res_set,
+            {"ok": True, "query": "Song Title Artist Name Mapper", "copied": True, "focused": True},
+        )
+        self.assertEqual(
+            res_diff,
+            {"ok": True, "query": "Song Title Mapper Insane", "copied": True, "focused": True},
+        )
+        self.assertEqual(
+            [c.args[0] for c in m_clip.call_args_list],
+            ["Song Title Artist Name Mapper", "Song Title Mapper Insane"],
+        )
+        self.assertEqual(m_focus.call_count, 2)
+
+        self.assertEqual(self.api.open_in_lazer("bad", None), {"ok": False, "error": "invalid_id"})
+        self.assertEqual(self.api.open_in_lazer(0, 0), {"ok": False, "error": "invalid_id"})
+
+        with mock.patch("main.sys.platform", "win32"), \
+             mock.patch("main.os.startfile", create=True) as m_start:
+            res_b = self.api.open_in_lazer(123, 4567)
+            res_s = self.api.open_in_lazer(123, None)
+        self.assertEqual(res_b, {"ok": True, "uri": "osu://b/4567"})
+        self.assertEqual(res_s, {"ok": True, "uri": "osu://s/123"})
+        self.assertEqual([c.args[0] for c in m_start.call_args_list], ["osu://b/4567", "osu://s/123"])
+
+        with mock.patch("main.sys.platform", "win32"), \
+             mock.patch("main.os.startfile", side_effect=OSError("no assoc"), create=True):
+            res_err = self.api.open_in_lazer(123, 789)
+        self.assertEqual(res_err, {"ok": False, "error": "open_failed"})
+
 
 class TestPPCalculator(unittest.TestCase):
     _MINIMAL_OSU = (
