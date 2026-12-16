@@ -6,6 +6,15 @@ All notable changes to **osu! Map Downloader** are documented in this file.
 
 ---
 
+## [v0.4.4] — 2026-12-16
+
+### Added
+- **Numeric star-rating range inputs (`min – max ★`):**
+  - Added two compact numeric inputs directly below the **Difficulty (stars)** dual slider for precise decimal bounds (e.g. `5.25 – 11.5★`).
+  - Full bidirectional sync between numeric inputs and slider thumbs, plus exact upper-bound filtering **above `10★`** (useful with `DT`).
+
+---
+
 ## [v0.4.3] — 2026-12-16
 
 ### Fixed

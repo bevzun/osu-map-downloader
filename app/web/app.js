@@ -466,13 +466,60 @@
     return Number.isFinite(v) ? v : null;
   }
 
+  function fmtSrVal(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return "0.0";
+    const r1 = Math.round(n * 10) / 10;
+    if (Math.abs(n - r1) < 0.001) return r1.toFixed(1);
+    return (Math.round(n * 100) / 100).toString();
+  }
+
+  function getSrRange() {
+    const rawLo = optNum("#srMin");
+    const rawHi = optNum("#srMax");
+    let lo = rawLo !== null ? Math.max(0, rawLo) : 0;
+    let hi = rawHi !== null ? Math.max(0, rawHi) : null;
+    if (hi !== null && lo > hi) {
+      const tmp = lo;
+      lo = hi;
+      hi = tmp;
+    }
+    return [lo, hi];
+  }
+
+  function updateSrLabel() {
+    const el = $("#srVal");
+    if (!el) return;
+    const [a, b] = getSrRange();
+    if (a <= 0 && b === null) el.textContent = t("any");
+    else if (a <= 0) el.textContent = `≤ ${fmtSrVal(b)}★`;
+    else if (b === null) el.textContent = `${fmtSrVal(a)}★+`;
+    else el.textContent = `${fmtSrVal(a)} – ${fmtSrVal(b)}★`;
+  }
+
+  function syncSrSliderFromInputs() {
+    if (!srSlider) return;
+    const [lo, hi] = getSrRange();
+    const sLo = Math.min(10, Math.max(0, lo));
+    const sHi = hi === null ? 10 : Math.min(10, Math.max(sLo, hi));
+    srSlider.set(sLo, sHi);
+  }
+
+  function syncSrInputsFromSlider(a, b) {
+    const minEl = $("#srMin");
+    const maxEl = $("#srMax");
+    if (minEl) minEl.value = a <= 0 ? "" : a.toFixed(1);
+    if (maxEl) maxEl.value = b >= 10 ? "" : b.toFixed(1);
+    updateSrLabel();
+  }
+
   // ---------------------------------------------------------------- filters
   function getFilters() {
     const modes = $$("#modeChips .chip.on").map((b) => parseInt(b.dataset.mode, 10));
     const statuses = $$("#statusChips .chip.on").map((b) => b.dataset.st);
     const styles = $$("#styleChips .chip.on").map((b) => b.dataset.style);
     const patterns = $$("#patternChips .chip.on").map((b) => b.dataset.pattern);
-    const [srLo, srHi] = srSlider.get();
+    const [srLo, srHi] = getSrRange();
     const [lenLo, lenHi] = lenSlider.get();
     return {
       modes,
@@ -481,7 +528,7 @@
       patterns,
       mods: state.mods.length ? state.mods.join("") : "NM",
       style_min: parseInt($("#styleMin").value || "45", 10) || 45,
-      sr: [srLo, srHi >= 10 ? null : srHi],
+      sr: [srLo, srHi],
       len: [lenLo, lenHi >= 600 ? null : lenHi],
       bpm: [optNum("#bpmMin"), optNum("#bpmMax")],
       ar: [optNum("#arMin"), optNum("#arMax")],
@@ -508,9 +555,16 @@
     updateStyleFilterUI();
     updatePatternFilterUI();
 
-    const srLo = cfg.sr && cfg.sr[0] != null ? Number(cfg.sr[0]) : 0;
-    const srHi = cfg.sr && cfg.sr[1] != null ? Number(cfg.sr[1]) : 10;
-    srSlider.set(srLo, srHi);
+    const srMinEl = $("#srMin");
+    const srMaxEl = $("#srMax");
+    if (srMinEl) {
+      srMinEl.value = (cfg.sr && cfg.sr[0] != null && Number(cfg.sr[0]) > 0) ? String(cfg.sr[0]) : "";
+    }
+    if (srMaxEl) {
+      srMaxEl.value = (cfg.sr && cfg.sr[1] != null && Number(cfg.sr[1]) !== 10) ? String(cfg.sr[1]) : "";
+    }
+    syncSrSliderFromInputs();
+    updateSrLabel();
 
     const lenLo = cfg.len && cfg.len[0] != null ? Number(cfg.len[0]) : 0;
     const lenHi = cfg.len && cfg.len[1] != null ? Number(cfg.len[1]) : 600;
@@ -588,9 +642,9 @@
       }
     }
     const modTag = state.mods.join("");
-    const [srLo, srHi] = srSlider ? srSlider.get() : [0, 10];
-    const hasSrFilter = srLo > 0 || srHi < 10;
-    const maxSr = srHi >= 10 ? Infinity : srHi;
+    const [srLo, srHi] = getSrRange();
+    const hasSrFilter = srLo > 0 || srHi !== null;
+    const maxSr = srHi === null ? Infinity : srHi;
     let outOfRangeResolved = false;
     $$("#list .diff-pill[data-bid]").forEach((pill) => {
       const bidStr = pill.dataset.bid;
@@ -1940,15 +1994,34 @@
     // Dual sliders
     srSlider = setupDual(
       "#srRange",
-      (a, b) => {
-        if (a <= 0 && b >= 10) $("#srVal").textContent = t("any");
-        else if (a <= 0) $("#srVal").textContent = `≤ ${b.toFixed(1)}★`;
-        else if (b >= 10) $("#srVal").textContent = `${a.toFixed(1)}★+`;
-        else $("#srVal").textContent = `${a.toFixed(1)} – ${b.toFixed(1)}★`;
+      () => updateSrLabel(),
+      () => {
+        const [a, b] = srSlider.get();
+        syncSrInputsFromSlider(a, b);
+        scheduleFilterChange(240);
       },
-      () => scheduleFilterChange(240),
-      () => scheduleFilterChange(25)
+      () => {
+        const [a, b] = srSlider.get();
+        syncSrInputsFromSlider(a, b);
+        scheduleFilterChange(25);
+      }
     );
+
+    const onSrNumInput = (delay) => {
+      syncSrSliderFromInputs();
+      updateSrLabel();
+      scheduleFilterChange(delay);
+    };
+    const srMinInput = $("#srMin");
+    const srMaxInput = $("#srMax");
+    if (srMinInput) {
+      srMinInput.addEventListener("input", () => onSrNumInput(200));
+      srMinInput.addEventListener("change", () => onSrNumInput(25));
+    }
+    if (srMaxInput) {
+      srMaxInput.addEventListener("input", () => onSrNumInput(200));
+      srMaxInput.addEventListener("change", () => onSrNumInput(25));
+    }
 
     lenSlider = setupDual(
       "#lenRange",

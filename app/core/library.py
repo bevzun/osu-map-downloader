@@ -721,12 +721,18 @@ class Library:
     def parse_filters(raw: dict) -> dict:
         raw = raw or {}
 
-        def rng(v, maxv):
+        def sr_rng(v):
             v = list(v) if v else [0, None]
             lo, hi = (v + [None, None])[:2]
-            lo = float(lo or 0)
-            hi = None if hi is None or float(hi) >= maxv else float(hi)
-            return [lo, hi]
+            lo = max(0.0, float(lo or 0))
+            if hi is None or str(hi).strip() == "":
+                hi_val = None
+            else:
+                hf = float(hi)
+                hi_val = None if hf == 10.0 else hf
+            if hi_val is not None and lo > hi_val:
+                lo, hi_val = hi_val, lo
+            return [lo, hi_val]
 
         def opt_rng(v):
             if not v or not isinstance(v, (list, tuple)):
@@ -760,8 +766,8 @@ class Library:
         return {
             "modes": set(int(m) for m in raw.get("modes", [0, 1, 2, 3])),
             "statuses": set(raw.get("statuses", ["ranked", "loved", "qualified", "pending", "graveyard"])),
-            "sr": rng(raw.get("sr"), 10),
-            "len": rng(raw.get("len"), 600),
+            "sr": sr_rng(raw.get("sr")),
+            "len": (lambda lv: [float((lv + [None, None])[0] or 0), None if (lv + [None, None])[1] is None or float((lv + [None, None])[1]) >= 600 else float((lv + [None, None])[1])])(list(raw.get("len")) if raw.get("len") else [0, None]),
             "bpm": opt_rng(raw.get("bpm")),
             "ar": opt_rng(raw.get("ar")),
             "patterns": patterns,

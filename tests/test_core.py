@@ -161,9 +161,20 @@ class TestMetaCacheAndLibrary(unittest.TestCase):
         res = self.lib.query(_f(modes=[1]), have=set())
         self.assertEqual([i["id"] for i in res["items"]], [300])
 
-        # Star range including open-ended 10+
+        # Star range including open-ended 10+ and explicit numeric bounds above 10★
         res = self.lib.query(_f(sr=[10, 10]), have=set())
         self.assertEqual([i["id"] for i in res["items"]], [200])
+        res_hi = self.lib.query(_f(sr=[8.0, 9.5]), have=set())
+        self.assertEqual([i["id"] for i in res_hi["items"]], [])
+        self._load_sets(sets + [
+            {"id": 500, "artist": "X", "title": "Ultra", "creator": "M", "status": "ranked",
+             "plays": 5, "diffs": [{"id": 51, "v": "X", "m": 0, "sr": 11.8, "len": 100, "p": 5},
+                                   {"id": 52, "v": "Y", "m": 0, "sr": 12.5, "len": 100, "p": 5}]},
+        ])
+        res_above10 = self.lib.query(_f(sr=[11.5, 12.0]), have=set())
+        self.assertEqual([i["id"] for i in res_above10["items"]], [500])
+        self.assertEqual([d["id"] for d in res_above10["items"][0]["diffs"]], [51])
+        self._load_sets(sets)
 
         # Length range including open-ended 600+
         res = self.lib.query(_f(len=[600, 600]), have=set())
