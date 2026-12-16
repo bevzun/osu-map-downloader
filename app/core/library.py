@@ -706,7 +706,7 @@ class Library:
             return Library._effective_sr_len(d, f, mod_sr_map)[2] if f is not None else int(d.get("len") or 0)
 
         return {
-            "plays": lambda s: (-s.get("plays", 0), s["id"]),
+            "plays": lambda s: (-s.get("plays", 0), -s.get("last_played", 0), s["id"]),
             "stars_desc": lambda s: -max((_sr(d) for d in diffs_fn(s)), default=0),
             "stars_asc": lambda s: min((_sr(d) for d in diffs_fn(s)), default=99),
             "length": lambda s: -max((_len(d) for d in diffs_fn(s)), default=0),
@@ -730,6 +730,22 @@ class Library:
             else:
                 hf = float(hi)
                 hi_val = None if hf == 10.0 else hf
+            if hi_val is not None and lo > hi_val:
+                lo, hi_val = hi_val, lo
+            return [lo, hi_val]
+
+        def len_rng(v, exact=False):
+            v = list(v) if v else [0, None]
+            lo, hi = (v + [None, None])[:2]
+            lo = max(0.0, float(lo or 0))
+            if hi is None or str(hi).strip() == "":
+                hi_val = None
+            else:
+                hf = max(0.0, float(hi))
+                if not exact and hf == 600.0 and (lo == 0.0 or lo == 600.0):
+                    hi_val = None
+                else:
+                    hi_val = hf
             if hi_val is not None and lo > hi_val:
                 lo, hi_val = hi_val, lo
             return [lo, hi_val]
@@ -767,7 +783,7 @@ class Library:
             "modes": set(int(m) for m in raw.get("modes", [0, 1, 2, 3])),
             "statuses": set(raw.get("statuses", ["ranked", "loved", "qualified", "pending", "graveyard"])),
             "sr": sr_rng(raw.get("sr")),
-            "len": (lambda lv: [float((lv + [None, None])[0] or 0), None if (lv + [None, None])[1] is None or float((lv + [None, None])[1]) >= 600 else float((lv + [None, None])[1])])(list(raw.get("len")) if raw.get("len") else [0, None]),
+            "len": len_rng(raw.get("len"), exact=bool(raw.get("len_exact"))),
             "bpm": opt_rng(raw.get("bpm")),
             "ar": opt_rng(raw.get("ar")),
             "patterns": patterns,
@@ -823,11 +839,18 @@ class Library:
                 }
         return out
 
-    def query(self, raw: dict, have: set[int], blocked: set[int] = frozenset(), sort: str = "plays",
-              offset: int = 0, limit: int = 100, bae_lookup: dict[int, dict | tuple] | None = None,
-              bae_analyzed_ids: set[int] | None = None, resolve_mod_sr=None,
-              mod_sr_map: dict[int, float] | None = None, cancel_check=None) -> dict:
-        f = self.parse_filters(raw)
+    def _filter_sets(
+        self,
+        f: dict,
+        have: set[int],
+        blocked: set[int],
+        bae_lookup: dict[int, dict | tuple] | None = None,
+        bae_analyzed_ids: set[int] | None = None,
+        mod_sr_map: dict[int, float] | None = None,
+        cancel_check=None,
+        only_ids: set[int] | None = None,
+        collect_cov: bool = True,
+    ) -> dict | None:
         has_bpm_ar = (
             f["bpm"][0] is not None or f["bpm"][1] is not None
             or f["ar"][0] is not None or f["ar"][1] is not None
@@ -845,30 +868,31 @@ class Library:
                 return True
             return isinstance(d.get("bf"), (list, tuple)) and len(d["bf"]) >= 3
 
-        with self.lock:
-            matched: list[dict] = []
-            matched_diffs_by_sid: dict[int, list[dict]] = {}
-            style_eligible = 0
-            style_analyzed = 0
-            style_unanalyzed_diffs = 0
-            bae_eligible = 0
-            bae_analyzed = 0
-            bae_unanalyzed_diffs = 0
-            bae_todo_unanalyzed_sets = 0
-            bae_todo_unanalyzed_diffs = 0
+        matched: list[dict] = []
+        matched_diffs_by_sid: dict[int, list[dict]] = {}
+        style_eligible = 0
+        style_analyzed = 0
+        style_unanalyzed_diffs = 0
+        bae_eligible = 0
+        bae_analyzed = 0
+        bae_unanalyzed_diffs = 0
+        bae_todo_unanalyzed_sets = 0
+        bae_todo_unanalyzed_diffs = 0
 
-            sets_iter = self.sets.values()
-            for idx, s in enumerate(sets_iter):
-                if cancel_check is not None and (idx & 127) == 0 and cancel_check():
-                    return {"stale": True, "version": self.version}
-                if not self._set_meta_ok(s, f):
-                    continue
-                cand = self._candidate_diffs(s, f)
-                non_bae_diffs = [d for d in cand if self._diff_non_bae_ok(d, f, mod_sr_map=mod_sr_map)]
-                if not non_bae_diffs:
-                    continue
+        for idx, s in enumerate(self.sets.values()):
+            if cancel_check is not None and (idx & 127) == 0 and cancel_check():
+                return None
+            sid = s["id"]
+            if only_ids is not None and sid not in only_ids:
+                continue
+            if not self._set_meta_ok(s, f):
+                continue
+            cand = self._candidate_diffs(s, f)
+            non_bae_diffs = [d for d in cand if self._diff_non_bae_ok(d, f, mod_sr_map=mod_sr_map)]
+            if not non_bae_diffs:
+                continue
 
-                sid = s["id"]
+            if collect_cov:
                 osu_cov = [d for d in non_bae_diffs if d["m"] == 0]
                 if osu_cov:
                     bae_eligible += 1
@@ -886,13 +910,14 @@ class Library:
                         bae_todo_unanalyzed_sets += 1
                         bae_todo_unanalyzed_diffs += unan
 
-                if has_bpm_ar:
-                    base_diffs = [d for d in non_bae_diffs if self._diff_bae_attrs_ok(d, f, bae_lookup=bae_lookup)]
-                    if not base_diffs:
-                        continue
-                else:
-                    base_diffs = non_bae_diffs
+            if has_bpm_ar:
+                base_diffs = [d for d in non_bae_diffs if self._diff_bae_attrs_ok(d, f, bae_lookup=bae_lookup)]
+                if not base_diffs:
+                    continue
+            else:
+                base_diffs = non_bae_diffs
 
+            if collect_cov:
                 osu_base = [d for d in base_diffs if d["m"] == 0]
                 if osu_base:
                     style_eligible += 1
@@ -900,21 +925,111 @@ class Library:
                         style_analyzed += 1
                     style_unanalyzed_diffs += sum(1 for d in osu_base if not d.get("st") and d.get("id"))
 
-                if has_style_or_pat:
-                    match_diffs = [
-                        d for d in base_diffs
-                        if self._diff_style_pat_ok(d, f, bae_lookup=bae_lookup, pat_mask=pat_mask)
-                    ]
-                    if not match_diffs:
-                        continue
-                else:
-                    match_diffs = base_diffs
+            if has_style_or_pat:
+                match_diffs = [
+                    d for d in base_diffs
+                    if self._diff_style_pat_ok(d, f, bae_lookup=bae_lookup, pat_mask=pat_mask)
+                ]
+                if not match_diffs:
+                    continue
+            else:
+                match_diffs = base_diffs
 
-                matched.append(s)
-                matched_diffs_by_sid[sid] = match_diffs
+            matched.append(s)
+            matched_diffs_by_sid[sid] = match_diffs
 
-            if cancel_check is not None and cancel_check():
+        if cancel_check is not None and cancel_check():
+            return None
+
+        return {
+            "matched": matched,
+            "matched_diffs_by_sid": matched_diffs_by_sid,
+            "bae_filter_active": bae_filter_active,
+            "style_eligible": style_eligible,
+            "style_analyzed": style_analyzed,
+            "style_unanalyzed_diffs": style_unanalyzed_diffs,
+            "bae_eligible": bae_eligible,
+            "bae_analyzed": bae_analyzed,
+            "bae_unanalyzed_diffs": bae_unanalyzed_diffs,
+            "bae_todo_unanalyzed_sets": bae_todo_unanalyzed_sets,
+            "bae_todo_unanalyzed_diffs": bae_todo_unanalyzed_diffs,
+        }
+
+    def count_matches(
+        self,
+        raw: dict,
+        have: set[int],
+        blocked: set[int] = frozenset(),
+        bae_lookup: dict[int, dict | tuple] | None = None,
+        mod_sr_map: dict[int, float] | None = None,
+        cancel_check=None,
+        only_ids: set[int] | None = None,
+    ) -> dict | None:
+        """Compute matched/have/blocked/todo counts and sizes without sorting or building items."""
+        f = self.parse_filters(raw)
+        with self.lock:
+            res = self._filter_sets(
+                f,
+                have,
+                blocked,
+                bae_lookup=bae_lookup,
+                mod_sr_map=mod_sr_map,
+                cancel_check=cancel_check,
+                only_ids=only_ids,
+                collect_cov=False,
+            )
+            if res is None:
+                return None
+            matched = res["matched"]
+            have_n = sum(1 for s in matched if s["id"] in have)
+            blocked_n = sum(1 for s in matched if s["id"] in blocked and s["id"] not in have)
+            todo = [s for s in matched if s["id"] not in blocked and s["id"] not in have]
+            size, exact = 0, 0
+            for s in todo:
+                n, ex = self.set_size(s, f["video"])
+                size += n
+                exact += ex
+            return {
+                "matched": len(matched),
+                "have": have_n,
+                "blocked": blocked_n,
+                "count": len(todo),
+                "size": size,
+                "size_exact": exact,
+            }
+
+    def query(self, raw: dict, have: set[int], blocked: set[int] = frozenset(), sort: str = "plays",
+              offset: int = 0, limit: int = 100, bae_lookup: dict[int, dict | tuple] | None = None,
+              bae_analyzed_ids: set[int] | None = None, resolve_mod_sr=None,
+              mod_sr_map: dict[int, float] | None = None, cancel_check=None,
+              only_ids: set[int] | None = None) -> dict:
+        f = self.parse_filters(raw)
+        with self.lock:
+            filt = self._filter_sets(
+                f,
+                have,
+                blocked,
+                bae_lookup=bae_lookup,
+                bae_analyzed_ids=bae_analyzed_ids,
+                mod_sr_map=mod_sr_map,
+                cancel_check=cancel_check,
+                only_ids=only_ids,
+                collect_cov=True,
+            )
+            if filt is None:
                 return {"stale": True, "version": self.version}
+
+            matched = filt["matched"]
+            matched_diffs_by_sid = filt["matched_diffs_by_sid"]
+            bae_filter_active = filt["bae_filter_active"]
+            style_eligible = filt["style_eligible"]
+            style_analyzed = filt["style_analyzed"]
+            style_unanalyzed_diffs = filt["style_unanalyzed_diffs"]
+            bae_eligible = filt["bae_eligible"]
+            bae_analyzed = filt["bae_analyzed"]
+            bae_unanalyzed_diffs = filt["bae_unanalyzed_diffs"]
+            bae_todo_unanalyzed_sets = filt["bae_todo_unanalyzed_sets"]
+            bae_todo_unanalyzed_diffs = filt["bae_todo_unanalyzed_diffs"]
 
             have_list = [s for s in matched if s["id"] in have]
             have_n = len(have_list)

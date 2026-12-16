@@ -7,7 +7,7 @@ from pathlib import Path
 
 APP_NAME = "OsuMapDownloader"
 APP_TITLE = "osu! Map Downloader"
-APP_VERSION = "0.4.6"
+APP_VERSION = "0.4.7"
 APP_AUTHOR = "bevzun"
 APP_REPO_URL = "https://github.com/bevzun/osu-map-downloader"
 APP_CHANGELOG_URLS = {

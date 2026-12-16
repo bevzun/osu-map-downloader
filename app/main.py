@@ -29,6 +29,7 @@ from core.beatmap_features import (  # noqa: E402
 from core.collections import collection_db_path, is_osu_running, read_collection_db, update_osu_collection  # noqa: E402
 from core.downloader import Downloader, DownloadState  # noqa: E402
 from core.library import Library, MetaCache, read_json_gz, write_json_gz  # noqa: E402
+from core.local_library import osu_db_path, scan_local_sets  # noqa: E402
 from core.osu_api import ApiError, OsuApi  # noqa: E402
 from core.paths import (  # noqa: E402
     APP_AUTHOR,
@@ -301,12 +302,18 @@ class Api:
         self._settings = Settings()
         self._cache = MetaCache()
         self._lib = Library(self._cache)
+        self._local_lib = Library(self._cache, style_cache=self._lib.style_cache)
+        self._style_lib = self._lib
         self._state = DownloadState()
         self._dl = Downloader(self._state)
         self._pp = PPCalculator()
         self._analysis_store = AnalysisStore(data_dir() / "analysis_v2.sqlite")
         self._have: set[int] = set()
         self._failed_import: set[int] = set()
+        self._local_scan_lock = threading.Lock()
+        self._local_scan_busy = False
+        self._local_scan_sig = None
+        self._local_scan_gen = 0
         self._load = {"busy": False, "stage": "", "n": 0, "error": "", "detail": ""}
         self._load_stop = threading.Event()
         self._size_stop = threading.Event()
@@ -343,6 +350,7 @@ class Api:
         self.rescan_songs()
         try:
             self._lib.load_default()
+            self._start_local_library_scan(force=True)
             self._start_local_style_scan()
             self._start_local_bae_scan()
         except Exception:
@@ -383,6 +391,70 @@ class Api:
         with self._songs_dir_lock:
             self._songs_dir_index_cache = (songs_dir, built)
         return built
+
+    def _start_local_library_scan(self, force: bool = False):
+        """Scan osu!.db + Songs folder into self._local_lib in the background."""
+        songs_dir = self._songs_dir()
+        db_file = osu_db_path(songs_dir)
+        db_sig = None
+        if db_file and db_file.is_file():
+            try:
+                st = db_file.stat()
+                db_sig = (int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                db_sig = None
+        sig = (songs_dir, db_sig, len(self._have))
+        with self._local_scan_lock:
+            if not force and sig == self._local_scan_sig:
+                return
+            self._local_scan_gen += 1
+            gen = self._local_scan_gen
+            self._local_scan_busy = True
+
+        with self._lib.lock:
+            src_snap = {sid: dict(s) for sid, s in self._lib.sets.items()}
+
+        def worker():
+            try:
+                local_sets = scan_local_sets(songs_dir, meta_cache=self._cache, source_sets=src_snap)
+                with self._local_scan_lock:
+                    if gen != self._local_scan_gen:
+                        return
+                with self._local_lib.lock:
+                    self._local_lib.style_cache.absorb(local_sets.values())
+                    self._local_lib.sets = local_sets
+                    self._local_lib._rebuild_bid_index()
+                    self._local_lib.version += 1
+                with self._local_scan_lock:
+                    if gen == self._local_scan_gen:
+                        self._local_scan_sig = sig
+                        self._local_scan_busy = False
+            except Exception:
+                traceback.print_exc()
+                with self._local_scan_lock:
+                    if gen == self._local_scan_gen:
+                        self._local_scan_busy = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _find_set_snapshot(self, sid: int, prefer_local: bool = False) -> dict | None:
+        libs = (self._local_lib, self._lib) if prefer_local else (self._lib, self._local_lib)
+        for lib in libs:
+            with lib.lock:
+                s = lib.sets.get(sid)
+                if s is not None:
+                    snap = {
+                        "id": s["id"],
+                        "title": s.get("title", ""),
+                        "artist": s.get("artist", ""),
+                        "creator": s.get("creator", ""),
+                        "status": s.get("status", "graveyard"),
+                        "diffs": [dict(d) for d in (s.get("diffs") or [])],
+                    }
+                    if s.get("folder"):
+                        snap["folder"] = s["folder"]
+                    return snap
+        return None
 
     def _start_local_style_scan(self):
         self._lib.start_local_style_scan(self._pp, self._songs_dir(), yield_fn=self._yield_if_ui_active)
@@ -585,6 +657,7 @@ class Api:
             path = res[0] if isinstance(res, (list, tuple)) else res
             self._settings.set(songs_dir=str(path))
             self.rescan_songs()
+            self._start_local_library_scan(force=True)
             self._start_local_style_scan()
             self._start_local_bae_scan()
         return self.init()
@@ -594,6 +667,7 @@ class Api:
         if d:
             self._settings.set(songs_dir=str(d))
             self.rescan_songs()
+            self._start_local_library_scan(force=True)
             self._start_local_style_scan()
             self._start_local_bae_scan()
         return self.init()
@@ -602,6 +676,7 @@ class Api:
         with self._songs_dir_lock:
             self._songs_dir_index_cache = None
         self._have, self._failed_import = scan_have(self._songs_dir())
+        self._start_local_library_scan(force=False)
         return len(self._have)
 
     def open_url(self, url):
@@ -615,17 +690,11 @@ class Api:
             bid = int(beatmap_id or 0)
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid_id"}
-        if sid <= 0:
+        if sid == 0:
             return {"ok": False, "error": "invalid_id"}
-        with self._lib.lock:
-            set_obj = self._lib.sets.get(sid)
-            if set_obj is None:
-                return {"ok": False, "error": "not_found"}
-            snap = {
-                "title": set_obj.get("title", ""),
-                "artist": set_obj.get("artist", ""),
-                "diffs": [dict(d) for d in set_obj.get("diffs") or []],
-            }
+        snap = self._find_set_snapshot(sid, prefer_local=False)
+        if snap is None:
+            return {"ok": False, "error": "not_found"}
         query = _build_osu_search_query(snap, bid)
         if not query:
             return {"ok": False, "error": "not_found"}
@@ -753,18 +822,115 @@ class Api:
         mod_sr_map = self._mod_sr_map_for_filters(filters)
         if self._query_epoch != my_epoch:
             return {"stale": True, "req_seq": req_seq}
-        res = self._lib.query(
-            filters,
-            self._have,
-            self._blocked() - self._have,
-            sort,
-            int(offset),
-            int(limit),
-            bae_lookup=bae_lookup,
-            bae_analyzed_ids=bae_analyzed_ids,
-            mod_sr_map=mod_sr_map,
-            cancel_check=lambda: self._query_epoch != my_epoch,
-        )
+
+        cancel_cb = lambda: self._query_epoch != my_epoch
+        raw_f = dict(filters or {})
+        raw_view = str(raw_f.get("view") or "all").lower()
+        local_f = dict(raw_f, view="all", played_only=False, min_plays=0)
+
+        if raw_view == "local":
+            only_in_pack = bool(raw_f.get("only_in_pack"))
+            with self._lib.lock:
+                pack_plays = {sid: int(s.get("plays", 0) or 0) for sid, s in self._lib.sets.items()}
+                pack_total_sets = len(self._lib.sets)
+                pack_version = self._lib.version
+            pack_ids = set(pack_plays)
+            with self._local_lib.lock:
+                local_have = set(self._local_lib.sets)
+                local_total = len(self._local_lib.sets)
+                local_ver = self._local_lib.version
+            res = self._local_lib.query(
+                local_f,
+                local_have,
+                frozenset(),
+                sort,
+                int(offset),
+                int(limit),
+                bae_lookup=bae_lookup,
+                bae_analyzed_ids=bae_analyzed_ids,
+                mod_sr_map=mod_sr_map,
+                cancel_check=cancel_cb,
+                only_ids=(pack_ids if only_in_pack else None),
+            )
+            if not isinstance(res, dict) or res.get("stale"):
+                if isinstance(res, dict) and req_seq is not None:
+                    res["req_seq"] = req_seq
+                return res
+            for it in res.get("items") or []:
+                in_pack = it["id"] in pack_plays
+                it["in_pack"] = in_pack
+                if in_pack and pack_plays[it["id"]] > 0:
+                    it["pack_plays"] = pack_plays[it["id"]]
+
+            pack_counts = self._lib.count_matches(
+                raw_f,
+                self._have,
+                self._blocked() - self._have,
+                bae_lookup=bae_lookup,
+                mod_sr_map=mod_sr_map,
+                cancel_check=cancel_cb,
+            )
+            if pack_counts is None:
+                return {"stale": True, "req_seq": req_seq}
+
+            if only_in_pack:
+                local_all = self._local_lib.count_matches(
+                    local_f,
+                    local_have,
+                    bae_lookup=bae_lookup,
+                    mod_sr_map=mod_sr_map,
+                    cancel_check=cancel_cb,
+                )
+                if local_all is None:
+                    return {"stale": True, "req_seq": req_seq}
+                local_count = local_all["matched"]
+            else:
+                local_count = res["matched"]
+
+            res["view"] = "local"
+            res["version"] = pack_version
+            res["total_sets"] = pack_total_sets
+            res["matched"] = pack_counts["matched"]
+            res["have"] = pack_counts["have"]
+            res["blocked"] = pack_counts["blocked"]
+            res["count"] = pack_counts["count"]
+            res["size"] = pack_counts["size"]
+            res["size_exact"] = pack_counts["size_exact"]
+            res["local_count"] = local_count
+            res["local_total"] = local_total
+            res["local_scanning"] = self._local_scan_busy
+            res["local_version"] = local_ver
+        else:
+            res = self._lib.query(
+                raw_f,
+                self._have,
+                self._blocked() - self._have,
+                sort,
+                int(offset),
+                int(limit),
+                bae_lookup=bae_lookup,
+                bae_analyzed_ids=bae_analyzed_ids,
+                mod_sr_map=mod_sr_map,
+                cancel_check=cancel_cb,
+            )
+            if isinstance(res, dict) and not res.get("stale"):
+                local_counts = self._local_lib.count_matches(
+                    local_f,
+                    set(),
+                    bae_lookup=bae_lookup,
+                    mod_sr_map=mod_sr_map,
+                    cancel_check=cancel_cb,
+                )
+                if local_counts is None:
+                    return {"stale": True, "req_seq": req_seq}
+                with self._local_lib.lock:
+                    local_total = len(self._local_lib.sets)
+                    local_ver = self._local_lib.version
+                res["local_count"] = local_counts["matched"]
+                res["local_total"] = local_total
+                res["local_scanning"] = self._local_scan_busy
+                res["local_version"] = local_ver
+
         if isinstance(res, dict) and req_seq is not None:
             res["req_seq"] = req_seq
         return res
@@ -774,28 +940,25 @@ class Api:
             sid = int(set_id)
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid_id"}
-        with self._lib.lock:
-            s = self._lib.sets.get(sid)
-            if s is None:
-                return {"ok": False, "error": "not_found"}
-            snap = {
-                "id": s["id"],
-                "status": s.get("status", "graveyard"),
-                "diffs": [dict(d) for d in s.get("diffs") or []],
-            }
+        is_local = str((filters or {}).get("view") or "").lower() == "local"
+        snap = self._find_set_snapshot(sid, prefer_local=is_local)
+        if snap is None:
+            return {"ok": False, "error": "not_found"}
         total_diffs = len(snap["diffs"])
         diff_ok_fn = None
         if filters is not None:
-            bae_lookup, _ = self._bae_lookup_for_filters(filters)
-            mod_sr_map = self._mod_sr_map_for_filters(filters)
-            parsed = self._lib.parse_filters(filters)
-            cand = self._lib._candidate_diffs(snap, parsed)
+            eff_filters = dict(filters, view="all", played_only=False, min_plays=0) if is_local else filters
+            target_lib = self._local_lib if is_local else self._lib
+            bae_lookup, _ = self._bae_lookup_for_filters(eff_filters)
+            mod_sr_map = self._mod_sr_map_for_filters(eff_filters)
+            parsed = target_lib.parse_filters(eff_filters)
+            cand = target_lib._candidate_diffs(snap, parsed)
             cand_ids = {d.get("id") for d in cand}
-            diff_ok_fn = lambda d: (d.get("id") in cand_ids) and self._lib._diff_ok(
+            diff_ok_fn = lambda d: (d.get("id") in cand_ids) and target_lib._diff_ok(
                 d, parsed, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map
             )
             if not show_all:
-                filtered = self._lib.matching_diffs(snap, parsed, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map)
+                filtered = target_lib.matching_diffs(snap, parsed, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map)
                 if filtered:
                     snap["diffs"] = filtered
         norm_mods, diffs = self._pp.calculate_set(snap, mods or [], songs_dir=self._songs_dir(), diff_ok_fn=diff_ok_fn)
@@ -850,15 +1013,22 @@ class Api:
             bae_running = bool(self._bae_thread and self._bae_thread.is_alive())
         with self._sr_lock:
             sr_version = self._sr_version
+        style_lib = getattr(self, "_style_lib", self._lib)
+        with self._local_lib.lock:
+            local_total = len(self._local_lib.sets)
+            local_version = self._local_lib.version
         return {
             "version": self._lib.version,
+            "local_version": local_version,
+            "local_scanning": self._local_scan_busy,
+            "local_total": local_total,
             "sr_version": sr_version,
             "source": self._lib.source,
             "load": self._load,
             "enrich": {"done": self._lib.enrich_done, "total": self._lib.enrich_total},
             "sizes": {"done": self._lib.size_done, "total": self._lib.size_total,
                       "running": bool(self._size_thread and self._size_thread.is_alive())},
-            "styles": {"done": self._lib.style_done, "total": self._lib.style_total,
+            "styles": {"done": style_lib.style_done, "total": style_lib.style_total,
                        "running": bool(self._style_thread and self._style_thread.is_alive())},
             "bae": {"done": bae_done, "total": bae_total, "running": bae_running},
             "player_style": self._lib.player_style(),
@@ -870,15 +1040,18 @@ class Api:
 
     def analyze_bae(self, filters=None, mods=None, limit=0, only_missing=False, primary_only=False):
         raw_f = dict(filters or {})
-        f = self._lib.parse_filters(raw_f)
+        is_local = str(raw_f.get("view") or "").lower() == "local"
+        eff_raw = dict(raw_f, view="all", played_only=False, min_plays=0) if is_local else raw_f
+        target_lib = self._local_lib if is_local else self._lib
+        f = target_lib.parse_filters(eff_raw)
         # Analyze and store under NM once; all mod filters derive BPM/AR from NM automatically.
         target_mods = "NM"
         # Scan base-matching sets (without active BPM/AR/pattern constraints) so users can populate unanalyzed maps
         cov_f = dict(f, bpm=[None, None], ar=[None, None], patterns=set())
-        mod_sr_map = self._mod_sr_map_for_filters(raw_f)
+        mod_sr_map = self._mod_sr_map_for_filters(eff_raw)
         existing = self._analysis_store.analyzed_diff_ids(mods=target_mods, analyzer_version=ANALYZER_VERSION)
-        have = set(self._have)
-        blocked = self._blocked() - have
+        have = set(self._local_lib.sets) if is_local else set(self._have)
+        blocked = set() if is_local else (self._blocked() - have)
 
         def _is_analyzed(d: dict) -> bool:
             bid = d.get("id")
@@ -934,32 +1107,33 @@ class Api:
                 idx += 1
             return out
 
-        with self._lib.lock:
+        with target_lib.lock:
             base_matched = [
-                s for s in self._lib.sets.values()
-                if self._lib.matches_base(s, cov_f, mod_sr_map=mod_sr_map) and int(s["id"]) not in blocked
+                s for s in target_lib.sets.values()
+                if target_lib.matches_base(s, cov_f, mod_sr_map=mod_sr_map) and int(s["id"]) not in blocked
             ]
-            ordered = sorted(base_matched, key=self._lib._sort_key_fn("plays", lambda s: self._lib._candidate_diffs(s, cov_f)))
+            ordered = sorted(base_matched, key=target_lib._sort_key_fn("plays", lambda s: target_lib._candidate_diffs(s, cov_f)))
             missing_sets = [s for s in ordered if int(s["id"]) not in have]
             have_sets = [s for s in ordered if int(s["id"]) in have]
             seen: set[int] = set()
+            skip_have_flag = False if is_local else f["skip_have"]
             if primary_only:
                 primary_target = (
-                    missing_sets if (only_missing and f["skip_have"])
-                    else (missing_sets + have_sets if f["skip_have"] else ordered)
+                    missing_sets if (only_missing and skip_have_flag)
+                    else (missing_sets + have_sets if skip_have_flag else ordered)
                 )
                 todo = _primary_diffs(primary_target, seen)
                 if not todo:
-                    if only_missing and f["skip_have"]:
+                    if only_missing and skip_have_flag:
                         todo = _round_robin_diffs(missing_sets, seen)
-                    elif f["skip_have"]:
+                    elif skip_have_flag:
                         todo = _round_robin_diffs(missing_sets, seen) + _round_robin_diffs(have_sets, seen)
                     else:
                         todo = _round_robin_diffs(ordered, seen)
             else:
-                if only_missing and f["skip_have"]:
+                if only_missing and skip_have_flag:
                     todo = _round_robin_diffs(missing_sets, seen)
-                elif f["skip_have"]:
+                elif skip_have_flag:
                     todo = _round_robin_diffs(missing_sets, seen) + _round_robin_diffs(have_sets, seen)
                 else:
                     todo = _round_robin_diffs(ordered, seen)
@@ -1006,6 +1180,8 @@ class Api:
                     if run_id == self._bae_run_id:
                         with self._lib.lock:
                             self._lib.version += 1
+                        with self._local_lib.lock:
+                            self._local_lib.version += 1
 
             def worker():
                 nonlocal styles_added
@@ -1137,7 +1313,7 @@ class Api:
         cached_map = self._analysis_store.get_all_mod_stars(sr_key)
         values: dict[int, float] = {bid: cached_map[bid] for bid in all_bids if bid in cached_map}
 
-        have = set(self._have)
+        have = set(self._have) | set(self._local_lib.sets)
         cache_dir = data_dir() / "osu_cache"
         local_todo: list[tuple[int, int, str]] = []
         remote_todo: list[tuple[int, int, str]] = []
@@ -1254,14 +1430,19 @@ class Api:
 
     def analyze_styles(self, filters, sort="plays"):
         self.stop_styles()
-        todo = self._lib.collect_style_todo(filters, sort)
+        raw_f = dict(filters or {})
+        is_local = str(raw_f.get("view") or "").lower() == "local"
+        eff_raw = dict(raw_f, view="all", played_only=False, min_plays=0) if is_local else raw_f
+        target_lib = self._local_lib if is_local else self._lib
+        self._style_lib = target_lib
+        todo = target_lib.collect_style_todo(eff_raw, sort)
         if not todo:
-            self._lib.style_total = 0
-            self._lib.style_done = 0
+            target_lib.style_total = 0
+            target_lib.style_done = 0
             return 0
         self._style_stop = threading.Event()
         self._style_thread = threading.Thread(
-            target=self._lib.analyze_styles_items,
+            target=target_lib.analyze_styles_items,
             args=(
                 todo,
                 self._pp,
@@ -1307,10 +1488,14 @@ class Api:
                 existing_names = [name for name, _ in cols]
             except Exception:
                 existing_names = []
-        bae_lookup, _ = self._bae_lookup_for_filters(filters or {})
-        mod_sr_map = self._mod_sr_map_for_filters(filters or {})
-        specs_all = self._lib.collection_specs(filters or {}, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map)
-        have_matched = sum(1 for sid in specs_all if sid in self._have)
+        raw_f = dict(filters or {})
+        is_local = str(raw_f.get("view") or "").lower() == "local"
+        eff_raw = dict(raw_f, view="all", played_only=False, min_plays=0) if is_local else raw_f
+        target_lib = self._local_lib if is_local else self._lib
+        bae_lookup, _ = self._bae_lookup_for_filters(eff_raw)
+        mod_sr_map = self._mod_sr_map_for_filters(eff_raw)
+        specs_all = target_lib.collection_specs(eff_raw, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map)
+        have_matched = len(specs_all) if is_local else sum(1 for sid in specs_all if sid in self._have)
         last_dl = len(self._last_dl_ids & self._have)
         default_name = (self._lib.source.get("name") or APP_AUTHOR).strip() or APP_AUTHOR
         return {
@@ -1326,10 +1511,20 @@ class Api:
     def create_collection(self, name, filters=None, scope="have_filtered", only_matching=True, replace=False):
         self.rescan_songs()
         d = self._songs_dir()
-        f = filters or {}
+        f = dict(filters or {})
         if scope == "last_download":
             target_ids = self._last_dl_ids & self._have
             specs = self._lib.collection_specs(f, set_ids=target_ids)
+        elif str(f.get("view") or "").lower() == "local":
+            eff_f = dict(f, view="all", played_only=False, min_plays=0)
+            bae_lookup, _ = self._bae_lookup_for_filters(eff_f)
+            mod_sr_map = self._mod_sr_map_for_filters(eff_f)
+            with self._lib.lock:
+                pack_ids = set(self._lib.sets)
+            only_ids = pack_ids if f.get("only_in_pack") else None
+            specs = self._local_lib.collection_specs(
+                eff_f, set_ids=only_ids, bae_lookup=bae_lookup, mod_sr_map=mod_sr_map
+            )
         else:
             bae_lookup, _ = self._bae_lookup_for_filters(f)
             mod_sr_map = self._mod_sr_map_for_filters(f)
@@ -1365,6 +1560,27 @@ class Api:
             self._last_dl_ids.add(sid)
             with self._lib.lock:
                 self._lib.version += 1
+                src_s = self._lib.sets.get(sid)
+                src_copy = None
+                if src_s is not None:
+                    src_copy = {
+                        "id": int(src_s["id"]),
+                        "artist": src_s.get("artist", ""),
+                        "title": src_s.get("title", ""),
+                        "creator": src_s.get("creator", ""),
+                        "status": src_s.get("status", "graveyard"),
+                        "video": bool(src_s.get("video", False)),
+                        "plays": 0,
+                        "last_played": int(time.time()),
+                        "diffs": [dict(d, p=0) for d in (src_s.get("diffs") or [])],
+                        "full": True,
+                    }
+            if src_copy is not None:
+                with self._local_lib.lock:
+                    if sid not in self._local_lib.sets:
+                        self._local_lib.sets[sid] = src_copy
+                        self._local_lib._rebuild_bid_index()
+                    self._local_lib.version += 1
 
         def on_done(dl_ids: list[int], _cancelled: bool):
             if not (self._settings.get("auto_collection") and dl_ids):

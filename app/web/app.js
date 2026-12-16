@@ -64,8 +64,10 @@
     dlPaused: false,
     dlLogCollapsed: false,
     listView: "todo",
+    onlyInPack: false,
     srReqId: 0,
     lastSrVersion: 0,
+    lastLocalVersion: -1,
     pendingSrBids: new Set(),
     srRequeryTimer: null,
     srFetchTimer: null,
@@ -239,6 +241,9 @@
     });
     $$("[data-tp]").forEach((el) => {
       el.placeholder = t(el.dataset.tp);
+    });
+    $$("[data-tt]").forEach((el) => {
+      el.title = t(el.dataset.tt);
     });
     $$("#langSeg button").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.lang === state.lang);
@@ -513,6 +518,80 @@
     updateSrLabel();
   }
 
+  function parseLenInput(id) {
+    const raw = ($(id)?.value || "").trim();
+    if (!raw) return null;
+    if (raw.includes(":")) {
+      const parts = raw.split(":").map((s) => s.trim());
+      if (parts.length === 2) {
+        const m = Number(parts[0]);
+        const s = Number(parts[1].replace(",", "."));
+        if (parts[0] !== "" && parts[1] !== "" && Number.isFinite(m) && Number.isFinite(s) && m >= 0 && s >= 0) {
+          return Math.round(m * 60 + s);
+        }
+        return null;
+      }
+      if (parts.length === 3) {
+        const h = Number(parts[0]);
+        const m = Number(parts[1]);
+        const s = Number(parts[2].replace(",", "."));
+        if (parts[0] !== "" && parts[1] !== "" && parts[2] !== "" && Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(s) && h >= 0 && m >= 0 && s >= 0) {
+          return Math.round(h * 3600 + m * 60 + s);
+        }
+        return null;
+      }
+      return null;
+    }
+    const v = Number(raw.replace(",", "."));
+    return Number.isFinite(v) && v >= 0 ? Math.round(v * 60) : null;
+  }
+
+  function fmtLenInput(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s <= 0) return "";
+    if (s % 60 === 0) return String(s / 60);
+    return fmtTime(s);
+  }
+
+  function getLenRange() {
+    const rawLo = parseLenInput("#lenMin");
+    const rawHi = parseLenInput("#lenMax");
+    let lo = rawLo !== null ? Math.max(0, rawLo) : 0;
+    let hi = rawHi !== null ? Math.max(0, rawHi) : null;
+    if (hi !== null && lo > hi) {
+      const tmp = lo;
+      lo = hi;
+      hi = tmp;
+    }
+    return [lo, hi];
+  }
+
+  function updateLenLabel() {
+    const el = $("#lenVal");
+    if (!el) return;
+    const [a, b] = getLenRange();
+    if (a <= 0 && b === null) el.textContent = t("no_limit");
+    else if (a <= 0) el.textContent = `≤ ${fmtTime(b)}`;
+    else if (b === null) el.textContent = `${fmtTime(a)}+`;
+    else el.textContent = `${fmtTime(a)} – ${fmtTime(b)}`;
+  }
+
+  function syncLenSliderFromInputs() {
+    if (!lenSlider) return;
+    const [lo, hi] = getLenRange();
+    const sLo = Math.min(600, Math.max(0, lo));
+    const sHi = hi === null ? 600 : Math.min(600, Math.max(sLo, hi));
+    lenSlider.set(sLo, sHi);
+  }
+
+  function syncLenInputsFromSlider(a, b) {
+    const minEl = $("#lenMin");
+    const maxEl = $("#lenMax");
+    if (minEl) minEl.value = a <= 0 ? "" : fmtLenInput(a);
+    if (maxEl) maxEl.value = b >= 600 ? "" : fmtLenInput(b);
+    updateLenLabel();
+  }
+
   // ---------------------------------------------------------------- filters
   function getFilters() {
     const modes = $$("#modeChips .chip.on").map((b) => parseInt(b.dataset.mode, 10));
@@ -520,7 +599,7 @@
     const styles = $$("#styleChips .chip.on").map((b) => b.dataset.style);
     const patterns = $$("#patternChips .chip.on").map((b) => b.dataset.pattern);
     const [srLo, srHi] = getSrRange();
-    const [lenLo, lenHi] = lenSlider.get();
+    const [lenLo, lenHi] = getLenRange();
     return {
       modes,
       statuses,
@@ -529,7 +608,8 @@
       mods: state.mods.length ? state.mods.join("") : "NM",
       style_min: parseInt($("#styleMin").value || "45", 10) || 45,
       sr: [srLo, srHi],
-      len: [lenLo, lenHi >= 600 ? null : lenHi],
+      len: [lenLo, lenHi],
+      len_exact: true,
       bpm: [optNum("#bpmMin"), optNum("#bpmMax")],
       ar: [optNum("#arMin"), optNum("#arMax")],
       min_plays: Math.max(0, parseInt($("#minPlays").value || "0", 10) || 0),
@@ -537,6 +617,7 @@
       video: $("#optVideo").checked,
       skip_have: true,
       view: state.listView || "todo",
+      only_in_pack: state.listView === "local" && Boolean(state.onlyInPack),
       played_only: $("#optPlayedOnly").checked,
     };
   }
@@ -566,9 +647,16 @@
     syncSrSliderFromInputs();
     updateSrLabel();
 
-    const lenLo = cfg.len && cfg.len[0] != null ? Number(cfg.len[0]) : 0;
-    const lenHi = cfg.len && cfg.len[1] != null ? Number(cfg.len[1]) : 600;
-    lenSlider.set(lenLo, lenHi);
+    const lenMinEl = $("#lenMin");
+    const lenMaxEl = $("#lenMax");
+    const cfgLenLo = cfg.len && cfg.len[0] != null ? Number(cfg.len[0]) : 0;
+    const cfgLenHiRaw = cfg.len && cfg.len[1] != null ? Number(cfg.len[1]) : null;
+    const isLegacyLenUnlimited = !cfg.len_exact && cfgLenHiRaw === 600 && (cfgLenLo <= 0 || cfgLenLo === 600);
+    const cfgLenHi = isLegacyLenUnlimited ? null : cfgLenHiRaw;
+    if (lenMinEl) lenMinEl.value = cfgLenLo > 0 ? fmtLenInput(cfgLenLo) : "";
+    if (lenMaxEl) lenMaxEl.value = cfgLenHi !== null ? fmtLenInput(cfgLenHi) : "";
+    syncLenSliderFromInputs();
+    updateLenLabel();
 
     $("#bpmMin").value = cfg.bpm && cfg.bpm[0] != null ? String(cfg.bpm[0]) : "";
     $("#bpmMax").value = cfg.bpm && cfg.bpm[1] != null ? String(cfg.bpm[1]) : "";
@@ -581,10 +669,19 @@
     $("#optPlayedOnly").checked = cfg.played_only !== undefined ? Boolean(cfg.played_only) : true;
   }
 
-  function setListView(view) {
-    const next = view === "have" ? "have" : "todo";
-    if (state.listView === next) return;
+  function setListView(view, opts = {}) {
+    const next = (view === "local" || view === "have") ? "local" : "todo";
+    let changed = state.listView !== next;
     state.listView = next;
+    if (next === "todo") {
+      if (state.onlyInPack) changed = true;
+      state.onlyInPack = false;
+    } else if (opts && opts.onlyInPack !== undefined) {
+      const nextOnly = Boolean(opts.onlyInPack);
+      if (state.onlyInPack !== nextOnly) changed = true;
+      state.onlyInPack = nextOnly;
+    }
+    if (!changed) return;
     $$("#listViewTabs button").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === next);
     });
@@ -743,6 +840,7 @@
       state.lastQuery = res;
       state.totalSets = res.total_sets;
       state.lastVersion = res.version;
+      if (res.local_version != null) state.lastLocalVersion = res.local_version;
       renderedItems.length = 0;
       renderedItems.push(...(res.items || []));
       state.shownCount = renderedItems.length;
@@ -797,8 +895,22 @@
 
     const todoTabCnt = $("#tabTodoCount");
     if (todoTabCnt) todoTabCnt.textContent = count.toLocaleString();
-    const haveTabCnt = $("#tabHaveCount");
-    if (haveTabCnt) haveTabCnt.textContent = have.toLocaleString();
+    const localCntEl = $("#tabLocalCount");
+    if (localCntEl) {
+      const scanning = Boolean(res.local_scanning) && !(Number(res.local_total || 0) > 0);
+      localCntEl.textContent = scanning ? "…" : Number(res.local_count || 0).toLocaleString();
+    }
+    const overlapEl = $("#tabPackOverlap");
+    if (overlapEl) {
+      const matched = Number(res.matched || 0);
+      if (matched > 0) {
+        overlapEl.textContent = t("tab_pack_overlap", { a: have.toLocaleString(), b: matched.toLocaleString() });
+        overlapEl.classList.remove("hidden");
+      } else {
+        overlapEl.textContent = "";
+        overlapEl.classList.add("hidden");
+      }
+    }
 
     const isApprox = count > 0 && res.size_exact < count;
     $("#sumSize").textContent = `${isApprox ? t("approx") + " " : ""}${formatBytes(res.size)}`;
@@ -932,9 +1044,25 @@
   }
 
   function renderListHeadAndMore(res) {
+    const onlyPackBtn = $("#btnOnlyInPack");
+    if (onlyPackBtn) {
+      const overlapCount = Number((res && res.have) || 0);
+      const showOnlyBtn = state.listView === "local" && overlapCount > 0;
+      onlyPackBtn.classList.toggle("hidden", !showOnlyBtn);
+      onlyPackBtn.classList.toggle("on", Boolean(state.onlyInPack));
+      if (showOnlyBtn) {
+        onlyPackBtn.textContent = t("only_in_pack", { n: overlapCount.toLocaleString() });
+      }
+    }
+
     const viewTotal = res && res.view_total != null ? res.view_total : ((res && res.matched) || 0);
     if (!res || viewTotal === 0) {
-      $("#listInfo").textContent = state.listView === "have" ? t("empty_have") : t("empty");
+      if (state.listView === "local") {
+        const scanning = Boolean(res && res.local_scanning) && !(Number((res && res.local_total) || 0) > 0);
+        $("#listInfo").textContent = scanning ? t("local_scanning") : (state.songsOk ? t("empty_local") : t("empty_local_no_folder"));
+      } else {
+        $("#listInfo").textContent = t("empty");
+      }
       $("#btnMore").classList.add("hidden");
       return;
     }
@@ -951,8 +1079,9 @@
       const hasStyleFilter = $$("#styleChips .chip.on").length > 0;
       const baeFilter = hasBaeFilter();
       const res = state.lastQuery;
-      if (state.listView === "have") {
-        empty.textContent = t("empty_have");
+      if (state.listView === "local") {
+        const scanning = Boolean(res && res.local_scanning) && !(Number((res && res.local_total) || 0) > 0);
+        empty.textContent = scanning ? t("local_scanning") : (state.songsOk ? t("empty_local") : t("empty_local_no_folder"));
       } else if (hasStyleFilter && res && (res.style_unanalyzed_diffs || 0) > 0) {
         const msg = document.createElement("div");
         msg.textContent = t("style_empty_hint", { a: res.style_analyzed || 0, b: res.style_eligible || 0 });
@@ -1350,8 +1479,12 @@
     img.className = "cover";
     img.loading = "lazy";
     img.alt = "";
-    img.src = `https://assets.ppy.sh/beatmaps/${item.id}/covers/list.jpg`;
-    img.onerror = () => { img.style.visibility = "hidden"; };
+    if (Number(item.id) > 0) {
+      img.src = `https://assets.ppy.sh/beatmaps/${item.id}/covers/list.jpg`;
+      img.onerror = () => { img.style.visibility = "hidden"; };
+    } else {
+      img.style.visibility = "hidden";
+    }
 
     const main = document.createElement("div");
     main.className = "map-main";
@@ -1366,9 +1499,13 @@
     titleBtn.type = "button";
     titleBtn.className = "map-title";
     titleBtn.textContent = item.title || `#${item.id}`;
-    titleBtn.addEventListener("click", () => {
-      api().open_url(`https://osu.ppy.sh/beatmapsets/${item.id}`);
-    });
+    if (Number(item.id) > 0) {
+      titleBtn.addEventListener("click", () => {
+        api().open_url(`https://osu.ppy.sh/beatmapsets/${item.id}`);
+      });
+    } else {
+      titleBtn.style.cursor = "default";
+    }
 
     const artist = document.createElement("span");
     artist.className = "map-artist";
@@ -1379,10 +1516,11 @@
     const badges = document.createElement("div");
     badges.className = "map-badges";
 
-    if (item.plays > 0) {
+    const playsNum = Number(item.plays || 0) > 0 ? Number(item.plays) : Number(item.pack_plays || 0);
+    if (playsNum > 0) {
       const pb = document.createElement("span");
       pb.className = "plays-badge";
-      pb.textContent = t("plays", { n: item.plays });
+      pb.textContent = t("plays", { n: playsNum });
       badges.appendChild(pb);
     }
 
@@ -1397,7 +1535,14 @@
       vb.textContent = t("video_badge");
       badges.appendChild(vb);
     }
-    if (item.have) {
+    if (state.listView === "local") {
+      if (item.in_pack) {
+        const ipb = document.createElement("span");
+        ipb.className = "tag in-pack";
+        ipb.textContent = t("in_pack_badge");
+        badges.appendChild(ipb);
+      }
+    } else if (item.have) {
       const hb = document.createElement("span");
       hb.className = "tag have";
       hb.textContent = t("have_badge");
@@ -1904,10 +2049,14 @@
 
       renderStatus(st);
 
+      const localVerChanged = st.local_version != null && st.local_version !== state.lastLocalVersion;
+      if (localVerChanged) {
+        state.lastLocalVersion = st.local_version;
+      }
       if (loadFinished || dlFinished) {
         if (loadFinished) state.expanded.clear();
         await refreshQuery(loadFinished);
-      } else if (st.version !== state.lastVersion) {
+      } else if (st.version !== state.lastVersion || localVerChanged) {
         const now = Date.now();
         const userActive = state.queryInFlight || state.queuedQueryReset !== null || (now - state.lastFilterInputAt) < 2500;
         if (!userActive && (now - state.lastBgRefreshAt) >= 2500) {
@@ -2073,15 +2222,34 @@
 
     lenSlider = setupDual(
       "#lenRange",
-      (a, b) => {
-        if (a <= 0 && b >= 600) $("#lenVal").textContent = t("no_limit");
-        else if (a <= 0) $("#lenVal").textContent = `≤ ${fmtTime(b)}`;
-        else if (b >= 600) $("#lenVal").textContent = `${fmtTime(a)}+`;
-        else $("#lenVal").textContent = `${fmtTime(a)} – ${fmtTime(b)}`;
+      () => updateLenLabel(),
+      () => {
+        const [a, b] = lenSlider.get();
+        syncLenInputsFromSlider(a, b);
+        scheduleFilterChange(240);
       },
-      () => scheduleFilterChange(240),
-      () => scheduleFilterChange(25)
+      () => {
+        const [a, b] = lenSlider.get();
+        syncLenInputsFromSlider(a, b);
+        scheduleFilterChange(25);
+      }
     );
+
+    const onLenNumInput = (delay) => {
+      syncLenSliderFromInputs();
+      updateLenLabel();
+      scheduleFilterChange(delay);
+    };
+    const lenMinInput = $("#lenMin");
+    const lenMaxInput = $("#lenMax");
+    if (lenMinInput) {
+      lenMinInput.addEventListener("input", () => onLenNumInput(200));
+      lenMinInput.addEventListener("change", () => onLenNumInput(25));
+    }
+    if (lenMaxInput) {
+      lenMaxInput.addEventListener("input", () => onLenNumInput(200));
+      lenMaxInput.addEventListener("change", () => onLenNumInput(25));
+    }
 
     // Chips
     $$("#modeChips .chip, #statusChips .chip").forEach((chip) => {
@@ -2155,7 +2323,15 @@
     $$("#listViewTabs button").forEach((btn) => {
       btn.addEventListener("click", () => setListView(btn.dataset.view));
     });
-    $("#sumHave").addEventListener("click", () => setListView("have"));
+    const onlyPackBtn = $("#btnOnlyInPack");
+    if (onlyPackBtn) {
+      onlyPackBtn.addEventListener("click", () => {
+        state.onlyInPack = !state.onlyInPack;
+        onlyPackBtn.classList.toggle("on", state.onlyInPack);
+        refreshQuery(true);
+      });
+    }
+    $("#sumHave").addEventListener("click", () => setListView("local", { onlyInPack: true }));
     $("#btnDlToggleLog").addEventListener("click", () => {
       state.dlLogCollapsed = !state.dlLogCollapsed;
       $("#dlLog").classList.toggle("hidden", state.dlLogCollapsed);

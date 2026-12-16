@@ -103,6 +103,12 @@
         <input type="range" min="0" max="600" step="15" value="0">
         <input type="range" min="0" max="600" step="15" value="600">
       </div>
+      <div class="row tight sr-num-row len-num-row">
+        <input id="lenMin" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-tp="ana_min_ph" data-tt="len_num_hint" class="num num-sm">
+        <span class="muted">–</span>
+        <input id="lenMax" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-tp="ana_max_ph" data-tt="len_num_hint" class="num num-sm">
+        <span class="muted sr-star-unit" data-t="len_min_unit"></span>
+      </div>
 
       <div class="num-filter-rows">
         <div class="num-filter-row">
@@ -250,9 +256,10 @@
       <div class="list-head-left">
         <div class="seg list-view-tabs" id="listViewTabs">
           <button type="button" data-view="todo" class="active"><span data-t="tab_to_download"></span> <span class="tab-cnt" id="tabTodoCount">0</span></button>
-          <button type="button" data-view="have"><span data-t="tab_installed"></span> <span class="tab-cnt" id="tabHaveCount">0</span></button>
+          <button type="button" data-view="local"><span data-t="tab_my_maps"></span> <span class="tab-cnt" id="tabLocalCount">0</span><span class="tab-overlap hidden" id="tabPackOverlap"></span></button>
         </div>
         <div class="muted small" id="listInfo"></div>
+        <button type="button" class="chip small-chip hidden" id="btnOnlyInPack"></button>
       </div>
       <div class="list-controls">
         <div class="mod-bar" id="globalMods">

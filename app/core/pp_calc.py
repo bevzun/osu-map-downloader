@@ -398,12 +398,29 @@ class PPCalculator:
         sid = int(set_obj["id"])
         diffs = list(set_obj.get("diffs") or [])
 
+        def _direct_local_bytes(d: dict) -> bytes | None:
+            folder = set_obj.get("folder")
+            osu_file = d.get("osu_file")
+            if not (songs_dir and folder and osu_file):
+                return None
+            fp = Path(songs_dir) / str(folder) / str(osu_file)
+            try:
+                if fp.is_file():
+                    raw = fp.read_bytes()
+                    if _is_valid_osu(raw):
+                        return raw
+            except OSError:
+                pass
+            return None
+
         def compute_one(d: dict) -> dict:
             bid = int(d.get("id") or 0)
             cache_key = (bid, mods_key)
             cached = self._cache_res_get(cache_key) if bid else None
             if cached is None:
-                raw = self.get_osu_bytes(sid, bid, d.get("v", ""), songs_dir) if bid else None
+                raw = _direct_local_bytes(d)
+                if raw is None and bid:
+                    raw = self.get_osu_bytes(sid, bid, d.get("v", ""), songs_dir)
                 cached = self.calculate_diff(raw, d, norm_mods, mod_bits)
                 if bid and not cached.get("error"):
                     self._cache_res_put(cache_key, cached)

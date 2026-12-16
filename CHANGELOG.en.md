@@ -6,6 +6,18 @@ All notable changes to **osu! Map Downloader** are documented in this file.
 
 ---
 
+## [v0.4.7] — 2026-12-16
+
+### Added
+- **«My maps» full local osu! library tab (`osu!.db` + `Songs/`):**
+  - Instead of showing only the overlap with the loaded pack, **My maps** now browses **all maps installed on your PC** (fast `osu!.db` parser supporting both `0x0C`/`0x0D` star formats plus `.osu`/`.osz` fallback, including local/unsubmitted maps).
+  - Shows a live parenthetical comparison against the active player/pack — `(in pack A of B)`, an **`in pack`** badge, and a one-click **`Only from pack (N)`** toggle.
+  - All filters (stars, length, mods, BPM/AR, patterns, style, search), local PP calculation, collections export, and `▶ In osu!` work directly across your local library.
+- **Numeric map length range inputs (marathons > 10 min):**
+  - Added **`min – max min`** inputs below the **Map length** slider accepting minutes (`15`, `1.5`, `30`) or `mm:ss` / `h:mm:ss` (`12:30`, `1:05:00`) with exact bounds well beyond 10 minutes.
+
+---
+
 ## [v0.4.6] — 2026-12-16
 
 ### Added

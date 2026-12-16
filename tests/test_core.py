@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 import sys
 import tempfile
 import threading
@@ -16,7 +17,7 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import main  # noqa: E402
-from core import downloader, library, net, osu_api, paths, pp_calc, songs, style_calc  # noqa: E402
+from core import downloader, library, local_library, net, osu_api, paths, pp_calc, songs, style_calc  # noqa: E402
 
 
 def _f(**kw) -> dict:
@@ -176,9 +177,26 @@ class TestMetaCacheAndLibrary(unittest.TestCase):
         self.assertEqual([d["id"] for d in res_above10["items"][0]["diffs"]], [51])
         self._load_sets(sets)
 
-        # Length range including open-ended 600+
+        # Length range including open-ended 600+ and marathon ranges (> 600s)
         res = self.lib.query(_f(len=[600, 600]), have=set())
         self.assertEqual([i["id"] for i in res["items"]], [200])
+        self._load_sets(sets + [
+            _make_set(600, artist="Marathon", title="Ten", status="ranked", plays=10,
+                      diffs=[_make_diff(601, 5.0, 600, mode=0)]),
+            _make_set(601, artist="Marathon", title="Twenty", status="ranked", plays=10,
+                      diffs=[_make_diff(602, 5.0, 1200, mode=0)]),
+            _make_set(602, artist="Marathon", title="Forty", status="ranked", plays=10,
+                      diffs=[_make_diff(603, 5.0, 2400, mode=0)]),
+        ])
+        self.assertEqual([i["id"] for i in self.lib.query(_f(len=[900, 1800], len_exact=True), have=set())["items"]], [601])
+        self.assertEqual([i["id"] for i in self.lib.query(_f(len=[1800, None], len_exact=True), have=set())["items"]], [602])
+        self.assertEqual([i["id"] for i in self.lib.query(_f(len=[300, 600], len_exact=True), have=set())["items"]], [600])
+        exact_600 = {i["id"] for i in self.lib.query(_f(len=[0, 600], len_exact=True), have=set())["items"]}
+        self.assertIn(600, exact_600)
+        self.assertNotIn(200, exact_600)
+        self.assertNotIn(601, exact_600)
+        self.assertNotIn(602, exact_600)
+        self._load_sets(sets)
 
         # Status groups: approved -> ranked, wip -> pending
         res_ranked = self.lib.query(_f(statuses=["ranked"]), have=set())
@@ -901,6 +919,120 @@ class TestMainApi(unittest.TestCase):
             {"ok": True, "query": "Song Title", "copied": True, "focused": False, "launched": True},
         )
         m_launch2.assert_called_once()
+
+    def test_api_local_view_query_overlap_and_details(self):
+        # Populate self.api._local_lib directly with:
+        # - sid 101 (also in pack, 200 plays in pack, 0 plays locally)
+        # - sid 888 (local-only map, NOT in pack)
+        # - sid -42 (local unsubmitted map, NOT in pack)
+        osu_unsub = (
+            "osu file format v14\n\n[General]\nMode: 0\n\n[Metadata]\n"
+            "Title:Local Practice\nArtist:LocalArtist\nCreator:Me\nVersion:PracticeDiff\n"
+            "BeatmapID:0\nBeatmapSetID:-1\n\n"
+            "[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\n"
+            "SliderMultiplier:1.4\nSliderTickRate:1\n\n[TimingPoints]\n0,300,4,2,0,100,1,0\n\n"
+            "[HitObjects]\n100,100,0,1,0,0:0:0:0:\n250,150,300,1,0,0:0:0:0:\n"
+            "400,200,600,1,0,0:0:0:0:\n150,300,900,1,0,0:0:0:0:\n"
+        )
+        unsub_dir = self.songs_path / "Local Practice Folder"
+        unsub_dir.mkdir()
+        (unsub_dir / "practice.osu").write_text(osu_unsub, encoding="utf-8")
+
+        with self.api._local_lib.lock:
+            self.api._local_lib.sets = {
+                101: {
+                    "id": 101,
+                    "artist": "Alpha",
+                    "title": "InstalledMap",
+                    "creator": "M1",
+                    "status": "ranked",
+                    "video": False,
+                    "plays": 0,
+                    "last_played": 2000,
+                    "folder": "101 Alpha - InstalledMap",
+                    "diffs": [_make_diff(1011, 4.0, 120, mode=0, version="Hard", plays=0)],
+                    "full": True,
+                },
+                888: {
+                    "id": 888,
+                    "artist": "LocalOnlyArtist",
+                    "title": "MyLocalMap",
+                    "creator": "LocalMapper",
+                    "status": "loved",
+                    "video": False,
+                    "plays": 0,
+                    "last_played": 5000,
+                    "folder": "888 LocalOnlyArtist - MyLocalMap",
+                    "diffs": [_make_diff(8881, 5.5, 180, mode=0, version="Extra", plays=0)],
+                    "full": True,
+                },
+                -42: {
+                    "id": -42,
+                    "artist": "LocalArtist",
+                    "title": "Local Practice",
+                    "creator": "Me",
+                    "status": "graveyard",
+                    "video": False,
+                    "plays": 0,
+                    "last_played": 1000,
+                    "folder": "Local Practice Folder",
+                    "diffs": [{
+                        "id": 0,
+                        "v": "PracticeDiff",
+                        "m": 0,
+                        "sr": 3.2,
+                        "len": 10,
+                        "p": 0,
+                        "osu_file": "practice.osu",
+                    }],
+                    "full": True,
+                },
+            }
+            self.api._local_lib._rebuild_bid_index()
+            self.api._local_lib.version += 1
+
+        # min_plays=999 filters pack counts to 0, yet local installed maps (plays=0 locally) are still returned!
+        res_hi_plays = self.api.query(_f(view="local", played_only=True, min_plays=999))
+        self.assertEqual(res_hi_plays["local_count"], 3)
+        self.assertEqual(res_hi_plays["matched"], 0)
+
+        # Requesting view='local' with played_only=True & min_plays=0 shows all local sets and full pack overlap
+        res_all = self.api.query(_f(view="local", played_only=True))
+        self.assertEqual(res_all["view"], "local")
+        self.assertEqual(res_all["local_count"], 3)
+        self.assertEqual(res_all["local_total"], 3)
+        self.assertEqual(res_all["matched"], 3)  # pack sets 101, 102, 103
+        self.assertEqual(res_all["have"], 1)     # pack overlap: 101
+        self.assertEqual(res_all["count"], 1)    # pack todo: 103
+        by_id = {it["id"]: it for it in res_all["items"]}
+        self.assertEqual(set(by_id), {101, 888, -42})
+        self.assertTrue(by_id[101]["in_pack"])
+        self.assertEqual(by_id[101].get("pack_plays"), 100)
+        self.assertFalse(by_id[888]["in_pack"])
+        self.assertFalse(by_id[-42]["in_pack"])
+
+        # only_in_pack narrows items to pack overlap while keeping local_count=3
+        res_overlap = self.api.query(_f(view="local", only_in_pack=True))
+        self.assertEqual([it["id"] for it in res_overlap["items"]], [101])
+        self.assertEqual(res_overlap["local_count"], 3)
+        self.assertEqual(res_overlap["view_total"], 1)
+
+        # Normal todo view also exposes local_count for the tab counter
+        res_todo = self.api.query(_f(view="todo"))
+        self.assertEqual(res_todo["local_count"], 3)
+
+        # open_in_osu & set_details work for local-only and negative-ID unsubmitted sets
+        with mock.patch("main._copy_text_to_clipboard", return_value=True), \
+             mock.patch("main._focus_osu_stable_window", return_value=True):
+            res_osu = self.api.open_in_osu(-42, None)
+        self.assertTrue(res_osu["ok"])
+        self.assertEqual(res_osu["query"], "Local Practice")
+
+        det = self.api.set_details(-42, mods=["NM"], filters=_f(view="local"))
+        self.assertTrue(det["ok"])
+        self.assertEqual(len(det["diffs"]), 1)
+        self.assertEqual(det["diffs"][0]["v"], "PracticeDiff")
+        self.assertEqual(det["diffs"][0]["error"], "")
 
     def test_detect_osu_stable_exe_skips_lazer(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1705,6 +1837,154 @@ class TestUpdater(unittest.TestCase):
         self.assertEqual(ch4["uk"], ["Тільки український опис"])
         self.assertEqual(ch4["en"], [])
         self.assertEqual(ch4["ru"], [])
+
+
+class TestLocalLibrary(unittest.TestCase):
+    @staticmethod
+    def _osu_str(text: str) -> bytes:
+        if not text:
+            return b"\x00"
+        raw = text.encode("utf-8")
+        out = bytearray([0x0B])
+        n = len(raw)
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            out.append(b | (0x80 if n else 0))
+            if not n:
+                break
+        out += raw
+        return bytes(out)
+
+    @classmethod
+    def _build_osu_db(cls, db_version: int, star_tag: int, entries: list[dict]) -> bytes:
+        buf = bytearray()
+        buf += struct.pack("<ii", db_version, len(entries))
+        buf += struct.pack("<Bq", 1, 0)
+        buf += cls._osu_str("player")
+        buf += struct.pack("<i", len(entries))
+        for ent in entries:
+            rec = bytearray()
+            for k in ("artist", "artist", "title", "title", "creator", "v"):
+                rec += cls._osu_str(ent.get(k, ""))
+            rec += cls._osu_str("audio.mp3")
+            rec += cls._osu_str(ent.get("md5", "0" * 32))
+            rec += cls._osu_str(ent.get("osu_file", "map.osu"))
+            rec += struct.pack("<BHHHq", ent.get("status_byte", 4), 10, 5, 1, 0)
+            rec += struct.pack("<ffffd", 5.0, 4.0, 8.0, 9.0, 1.4)
+            mode = int(ent.get("m", 0))
+            sr_val = float(ent.get("sr", 4.5))
+            for m_idx in range(4):
+                if m_idx == mode:
+                    rec += struct.pack("<i", 1)
+                    rec += struct.pack("<BiB", 0x08, 0, star_tag)
+                    rec += struct.pack("<f" if star_tag == 0x0C else "<d", sr_val)
+                else:
+                    rec += struct.pack("<i", 0)
+            rec += struct.pack("<iiii", 100, int(ent.get("len", 120)) * 1000, 30000, 0)
+            rec += struct.pack("<iii", int(ent.get("bid", 1)), int(ent.get("sid", 1)), 0)
+            rec += b"\x09\x09\x09\x09" + struct.pack("<hf", 0, 0.7) + struct.pack("<B", mode)
+            rec += cls._osu_str("") + cls._osu_str("") + struct.pack("<h", 0) + cls._osu_str("")
+            rec += struct.pack("<BqB", 0, int(ent.get("last_played", 123456)), 0)
+            rec += cls._osu_str(ent.get("folder", ""))
+            rec += b"\x00" * (8 + 5 + 4 + 1)
+            if db_version < 20191106:
+                buf += struct.pack("<i", len(rec))
+            buf += rec
+        return bytes(buf)
+
+    def test_parse_osu_db_float64_and_float32_formats(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sample = [{
+                "sid": 555,
+                "bid": 5551,
+                "artist": "TestArtist",
+                "title": "TestSong",
+                "creator": "TestMapper",
+                "v": "Insane",
+                "m": 0,
+                "sr": 5.25,
+                "len": 150,
+                "status_byte": 4,
+                "last_played": 999000,
+                "folder": "555 TestArtist - TestSong",
+                "osu_file": "insane.osu",
+                "md5": "abc123",
+            }]
+            p64 = root / "osu_old.db"
+            p64.write_bytes(self._build_osu_db(20240101, 0x0D, sample))
+            res64 = local_library.parse_osu_db(p64)
+            self.assertEqual(len(res64), 1)
+            self.assertEqual(res64[0]["sid"], 555)
+            self.assertEqual(res64[0]["bid"], 5551)
+            self.assertEqual(res64[0]["title"], "TestSong")
+            self.assertEqual(res64[0]["sr"], 5.25)
+            self.assertEqual(res64[0]["len"], 150)
+            self.assertEqual(res64[0]["status"], "ranked")
+            self.assertEqual(res64[0]["last_played"], 999000)
+
+            p32 = root / "osu_2025.db"
+            p32.write_bytes(self._build_osu_db(20250107, 0x0C, sample))
+            res32 = local_library.parse_osu_db(p32)
+            self.assertEqual(len(res32), 1)
+            self.assertAlmostEqual(res32[0]["sr"], 5.25, places=2)
+            self.assertEqual(res32[0]["folder"], "555 TestArtist - TestSong")
+
+    def test_scan_local_sets_combines_osu_db_folders_and_osz(self):
+        with tempfile.TemporaryDirectory() as td:
+            osu_dir = Path(td)
+            songs_dir = osu_dir / "Songs"
+            songs_dir.mkdir()
+            # 1. Folder present in osu!.db
+            (songs_dir / "555 TestArtist - TestSong").mkdir()
+            (osu_dir / "osu!.db").write_bytes(self._build_osu_db(20250107, 0x0C, [{
+                "sid": 555,
+                "bid": 5551,
+                "artist": "TestArtist",
+                "title": "TestSong",
+                "creator": "TestMapper",
+                "v": "Insane",
+                "m": 0,
+                "sr": 5.5,
+                "len": 200,
+                "status_byte": 7,  # loved
+                "last_played": 42000,
+                "folder": "555 TestArtist - TestSong",
+                "osu_file": "insane.osu",
+            }]))
+            # 2. Unindexed unsubmitted folder without BeatmapSetID
+            unindexed = songs_dir / "Unranked Practice"
+            unindexed.mkdir()
+            (unindexed / "p.osu").write_text(
+                "osu file format v14\n[General]\nMode: 0\n[Metadata]\nTitle:CustomPrac\nArtist:A\nCreator:M\nVersion:Hard\nBeatmapID:0\nBeatmapSetID:-1\n",
+                encoding="utf-8",
+            )
+            # 3. Freshly downloaded .osz not yet imported into osu!.db
+            (songs_dir / "777 Imported Soon.osz").write_bytes(b"PK\x03\x04")
+            src_sets = {
+                777: {
+                    "id": 777,
+                    "artist": "SrcArtist",
+                    "title": "SrcOsz",
+                    "creator": "SrcMapper",
+                    "status": "ranked",
+                    "video": True,
+                    "plays": 99,
+                    "diffs": [_make_diff(7771, 6.1, 140, plays=99)],
+                }
+            }
+
+            local_sets = local_library.scan_local_sets(songs_dir, source_sets=src_sets)
+            self.assertIn(555, local_sets)
+            self.assertEqual(local_sets[555]["status"], "loved")
+            self.assertEqual(local_sets[555]["last_played"], 42000)
+            self.assertIn(777, local_sets)
+            self.assertEqual(local_sets[777]["title"], "SrcOsz")
+            self.assertEqual(local_sets[777]["plays"], 0)
+            unsub_keys = [k for k in local_sets if k < 0]
+            self.assertEqual(len(unsub_keys), 1)
+            self.assertEqual(local_sets[unsub_keys[0]]["title"], "CustomPrac")
 
 
 if __name__ == "__main__":

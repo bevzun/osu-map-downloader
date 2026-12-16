@@ -1135,6 +1135,23 @@ select {
   color: #fbcfe8;
 }
 
+.list-view-tabs .tab-overlap {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  margin-left: 2px;
+}
+
+.list-view-tabs button.active .tab-overlap {
+  color: #f9a8d4;
+}
+
+.small-chip {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
 .list-controls {
   display: flex;
   align-items: center;
@@ -1420,6 +1437,12 @@ select {
   background: rgba(74, 222, 128, 0.14);
   color: var(--ok);
   border-color: rgba(74, 222, 128, 0.35);
+}
+
+.tag.in-pack {
+  background: rgba(255, 102, 170, 0.14);
+  color: var(--accent-hover);
+  border-color: rgba(255, 102, 170, 0.35);
 }
 
 .tag.blocked {
