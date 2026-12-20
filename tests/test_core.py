@@ -673,7 +673,7 @@ class TestDownloaderAndState(unittest.TestCase):
             self.assertTrue(done_evt.wait(timeout=4))
             self.dl.thread.join(timeout=2)
 
-        self.assertEqual(opened_uris, ["osu://b/1031"])
+        self.assertEqual(opened_uris, ["osu://dl/103"])
         self.assertEqual(ok_ids, [103])
         self.assertEqual(self.dl.progress()["ok"], 1)
         m_fetch.assert_not_called()
@@ -717,8 +717,103 @@ class TestDownloaderAndState(unittest.TestCase):
             )
             self.assertTrue(done_evt3.wait(timeout=4))
             self.dl.thread.join(timeout=2)
-        m_open3.assert_called_once_with("osu://b/3051")
+        m_open3.assert_called_once_with("osu://dl/305")
         m_dl_one3.assert_called_once()
+
+    def test_cancel_and_restart_skips_blocked_primary_mirror_immediately(self):
+        lim = net.LIMITERS["osu.direct"]
+        orig_blocked_until = lim.blocked_until
+        orig_calls = list(lim.calls)
+
+        def _restore_limiter():
+            with lim.lock:
+                lim.blocked_until = orig_blocked_until
+                lim.calls = orig_calls
+
+        self.addCleanup(_restore_limiter)
+
+        lim.block_for(60)
+        called_urls: list[str] = []
+
+        def _fake_fetch(url: str, part: Path, sid: int):
+            called_urls.append(url)
+            part.write_bytes(b"PK" + b"\x00" * 1024)
+            return "ok", f"{sid} Map.osz"
+
+        done_evt = threading.Event()
+        t0 = time.monotonic()
+        with mock.patch.object(downloader, "limiter_for", side_effect=net.limiter_for), \
+             mock.patch.object(self.dl, "_fetch", side_effect=_fake_fetch):
+            started = self.dl.start(
+                [{"id": 105, "title": "Skip Blocked Primary"}],
+                str(self.songs_path),
+                False,
+                1026,
+                on_done=lambda _ids, _c: done_evt.set(),
+            )
+            self.assertTrue(started)
+            self.assertTrue(done_evt.wait(timeout=2.0))
+            self.dl.thread.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(len(called_urls), 1)
+        self.assertNotIn("osu.direct", called_urls[0])
+        self.assertIn("nerinyan", called_urls[0])
+        self.assertEqual(self.dl.progress()["ok"], 1)
+        self.assertTrue((self.songs_path / "105 Map.osz").is_file())
+
+        # Verify cancel() closes the active response and rapid cancel() + start() succeeds cleanly.
+        entered_fetch = threading.Event()
+        release_fetch = threading.Event()
+        closed_evt = threading.Event()
+
+        class _FakeResp:
+            status_code = 200
+            headers = {"Content-Length": "1026"}
+
+            def iter_content(self, _chunk_size):
+                entered_fetch.set()
+                release_fetch.wait(timeout=3.0)
+                return iter(())
+
+            def close(self):
+                closed_evt.set()
+                release_fetch.set()
+
+        fake_sess = mock.Mock()
+        fake_sess.get.return_value = _FakeResp()
+        done_restart = threading.Event()
+
+        def _fast_fetch(url: str, part: Path, sid: int):
+            part.write_bytes(b"PK" + b"\x00" * 1024)
+            return "ok", f"{sid} Restarted.osz"
+
+        with mock.patch.object(downloader, "session", return_value=fake_sess):
+            self.assertTrue(
+                self.dl.start(
+                    [{"id": 106, "title": "Slow Stream"}],
+                    str(self.songs_path),
+                    False,
+                    1026,
+                )
+            )
+            self.assertTrue(entered_fetch.wait(timeout=2.0))
+            self.dl.cancel()
+            self.assertTrue(closed_evt.wait(timeout=2.0))
+            with mock.patch.object(self.dl, "_fetch", side_effect=_fast_fetch):
+                restarted = self.dl.start(
+                    [{"id": 107, "title": "Restarted"}],
+                    str(self.songs_path),
+                    False,
+                    1026,
+                    on_done=lambda _ids, _c: done_restart.set(),
+                )
+                self.assertTrue(restarted)
+                self.assertTrue(done_restart.wait(timeout=2.0))
+                self.dl.thread.join(timeout=2.0)
+
+        self.assertEqual(self.dl.progress()["ok"], 1)
+        self.assertTrue((self.songs_path / "107 Restarted.osz").is_file())
 
 
 class TestOsuApi(unittest.TestCase):
@@ -1122,8 +1217,15 @@ class TestMainApi(unittest.TestCase):
              mock.patch.object(main, "is_osu_running", return_value=True), \
              mock.patch.object(main, "open_osu_uri", return_value=True) as m_open:
             res = self.api.open_osu_direct(103, None)
-        self.assertEqual(res, {"ok": True, "uri": "osu://b/5441873", "osu_running": True})
-        m_open.assert_called_once_with("osu://b/5441873")
+        self.assertEqual(res, {"ok": True, "uri": "osu://dl/103", "osu_running": True})
+        m_open.assert_called_once_with("osu://dl/103")
+
+        with mock.patch.object(main, "has_osu_protocol", return_value=True), \
+             mock.patch.object(main, "is_osu_running", return_value=True), \
+             mock.patch.object(main, "open_osu_uri", return_value=True) as m_open_fb:
+            res_fb = self.api.open_osu_direct(0, 5441873)
+        self.assertEqual(res_fb, {"ok": True, "uri": "osu://b/5441873", "osu_running": True})
+        m_open_fb.assert_called_once_with("osu://b/5441873")
 
         with mock.patch.object(main, "has_osu_protocol", return_value=False):
             res_no_proto = self.api.open_osu_direct(103, 5441873)

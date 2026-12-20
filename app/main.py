@@ -606,24 +606,17 @@ class Api:
         return True
 
     def open_osu_direct(self, set_id, beatmap_id=None):
-        """Open osu://b/<beatmap_id> (or osu://s/<set_id>) to trigger osu!direct in-game."""
+        """Open osu://dl/<set_id> (or osu://b/<beatmap_id> fallback) to trigger osu!direct in-game."""
         try:
             sid = int(set_id or 0)
             bid = int(beatmap_id or 0)
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid_id"}
-        if bid <= 0 and sid > 0:
-            snap = self._find_set_snapshot(sid, prefer_local=False)
-            if snap:
-                diffs = [d for d in (snap.get("diffs") or []) if int(d.get("id") or 0) > 0]
-                if diffs:
-                    best = max(diffs, key=lambda d: (int(d.get("p") or 0), float(d.get("sr") or 0)))
-                    bid = int(best.get("id") or 0)
         if bid <= 0 and sid <= 0:
             return {"ok": False, "error": "invalid_id"}
         if not has_osu_protocol():
             return {"ok": False, "error": "no_protocol"}
-        uri = f"osu://b/{bid}" if bid > 0 else f"osu://s/{sid}"
+        uri = f"osu://dl/{sid}" if sid > 0 else f"osu://b/{bid}"
         if not open_osu_uri(uri):
             return {"ok": False, "error": "open_failed"}
         return {"ok": True, "uri": uri, "osu_running": is_osu_running()}
@@ -1638,7 +1631,9 @@ class Api:
             on_done=on_done,
             use_osu_direct=bool(self._settings.get("use_osu_direct", False)),
         )
-        return {"ok": ok, "count": len(items)}
+        if not ok:
+            return {"ok": False, "error": "busy"}
+        return {"ok": True, "count": len(items)}
 
     def enqueue_download(self, filters):
         if not self._dl.is_running():

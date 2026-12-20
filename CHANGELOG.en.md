@@ -6,6 +6,18 @@ All notable changes to **osu! Map Downloader** are documented in this file.
 
 ---
 
+## [v0.4.9] — 2026-12-20
+
+### Fixed
+- **osu!direct downloads (`osu://dl/...`):**
+  - Switched URI scheme to `osu://dl/<set_id>` (falling back to `osu://b/<beatmap_id>` only when `set_id <= 0`) so osu! stable triggers an actual beatmapset download instead of just focusing the game window.
+  - Fixed 64-bit Win32 `HANDLE` types in `is_osu_running()`, shortened the osu!direct timeout to `25 s`, and switch the rest of the queue to mirrors after `2` consecutive timeouts.
+- **Download freeze after Cancel → Restart:**
+  - When the primary mirror (`osu.direct`) is on a rate-limit cooldown (`429`), restarting a download now skips immediately to fallback mirrors (`nerinyan` → `beatconnect` → `sayobot`) instead of silently blocking for 60 seconds.
+  - Cancel now immediately closes the active HTTP response, resets the paused flag, and waits briefly for the stopped thread so rapid Cancel → Start always succeeds cleanly.
+
+---
+
 ## [v0.4.8] — 2026-12-20
 
 ### Added

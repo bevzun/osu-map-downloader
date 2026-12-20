@@ -18,11 +18,11 @@ from .net import MIRRORS, filename_from_headers, limiter_for, retry_after, sessi
 from .paths import data_dir, has_osu_protocol
 
 MAX_FAILS = 3  # after this many failed runs a set is skipped (can be reset in the UI)
-_OSU_URI_RE = re.compile(r"^osu://[bs]/\d+$")
+_OSU_URI_RE = re.compile(r"^osu://(?:dl|b|s)/\d+$")
 
 
 def open_osu_uri(uri: str) -> bool:
-    """Open a validated osu://b/<id> or osu://s/<id> link via the registered OS handler."""
+    """Open a validated osu://dl/<id>, osu://b/<id>, or osu://s/<id> link via the registered OS handler."""
     u = str(uri or "").strip()
     if not _OSU_URI_RE.fullmatch(u):
         return False
@@ -109,8 +109,9 @@ class Downloader:
         self.on_done = None
         self._items: list[dict] = []
         self._queued_ids: set[int] = set()
-        self._osu_direct_timeout = 45.0
+        self._osu_direct_timeout = 25.0
         self._osu_direct_pace = 1.2
+        self._active_resp: requests.Response | None = None
         self._reset_progress()
 
     def _reset_progress(self):
@@ -134,9 +135,18 @@ class Downloader:
         on_ok=None,
         on_done=None,
         use_osu_direct: bool = False,
-        osu_direct_timeout: float = 45.0,
+        osu_direct_timeout: float = 25.0,
         osu_direct_pace: float = 1.2,
     ):
+        old_thread: threading.Thread | None = None
+        with self.lock:
+            if self.thread and self.thread.is_alive():
+                if self.stop.is_set():
+                    old_thread = self.thread
+                else:
+                    return False
+        if old_thread is not None:
+            old_thread.join(timeout=3.0)
         with self.lock:
             if self.thread and self.thread.is_alive():
                 return False
@@ -195,6 +205,14 @@ class Downloader:
     def cancel(self):
         self.stop.set()
         self.unpaused.set()
+        with self.lock:
+            self.p["paused"] = False
+            resp = self._active_resp
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
     def clear_finished(self):
         with self.lock:
@@ -230,7 +248,7 @@ class Downloader:
         return not self.stop.is_set()
 
     def _download_via_osu_direct(self, sid: int, bid: int, title: str, folder: Path) -> str:
-        uri = f"osu://b/{bid}" if bid > 0 else f"osu://s/{sid}"
+        uri = f"osu://dl/{sid}" if sid > 0 else f"osu://b/{bid}"
         with self.lock:
             self.p["current"] = {"id": sid, "title": title, "mirror": f"osu!direct ({uri})", "got": 0, "size": 0}
         if not open_osu_uri(uri):
@@ -280,7 +298,7 @@ class Downloader:
                         result = "ok"
                     else:
                         direct_timeouts += 1
-                        if direct_timeouts >= 3:
+                        if direct_timeouts >= 2:
                             direct_active = False
                             self._log("fail", sid, title, "osu!direct timeout → mirrors")
                 if result is None:
@@ -328,8 +346,24 @@ class Downloader:
                     continue
                 url = (url_v if video else url_nv).format(id=sid)
                 lim = limiter_for(url)
-                if lim and not lim.wait(self.stop):
-                    return "cancelled"
+                if lim is not None:
+                    skipped_mirror = False
+                    while True:
+                        ok_lim, delay = lim.try_acquire()
+                        if ok_lim:
+                            break
+                        if delay > 1.5:
+                            cool[name] = max(cool.get(name, 0), time.time() + delay)
+                            all_404 = False
+                            primary_limited |= name == MIRRORS[0][0]
+                            skipped_mirror = True
+                            break
+                        with self.lock:
+                            self.p["current"] = {"id": sid, "title": title, "mirror": name, "got": 0, "size": 0}
+                        if self.stop.wait(delay):
+                            return "cancelled"
+                    if skipped_mirror:
+                        continue
                 with self.lock:
                     self.p["current"] = {"id": sid, "title": title, "mirror": name, "got": 0, "size": 0}
                 status, info = self._fetch(url, part, sid)
@@ -360,7 +394,7 @@ class Downloader:
             if all_404:
                 return "missing"
             if primary_limited:
-                wait = max(30, cool.get(MIRRORS[0][0], 0) - time.time() + 3)
+                wait = max(5, min(60, cool.get(MIRRORS[0][0], 0) - time.time() + 1))
                 if not self._wait(wait, "rate_limit"):
                     return "cancelled"
                 cool.clear()
@@ -368,48 +402,64 @@ class Downloader:
             return last or "error"
 
     def _fetch(self, url: str, part: Path, sid: int):
+        r = None
         try:
-            with session().get(url, stream=True, timeout=(15, 60), allow_redirects=True) as r:
-                if r.status_code == 429:
-                    return "429", retry_after(r, 60)
-                if r.status_code == 404:
-                    return "404", None
-                if r.status_code != 200:
-                    return f"HTTP {r.status_code}", None
-                total = int(r.headers.get("Content-Length") or 0)
-                with self.lock:
-                    if self.p["current"]:
-                        self.p["current"]["size"] = total
-                got = 0
-                first = b""
-                with open(part, "wb") as f:
-                    for chunk in r.iter_content(64 * 1024):
-                        if self.stop.is_set():
+            r = session().get(url, stream=True, timeout=(15, 60), allow_redirects=True)
+            with self.lock:
+                self._active_resp = r
+            if self.stop.is_set():
+                raise InterruptedError
+            if r.status_code == 429:
+                return "429", retry_after(r, 60)
+            if r.status_code == 404:
+                return "404", None
+            if r.status_code != 200:
+                return f"HTTP {r.status_code}", None
+            total = int(r.headers.get("Content-Length") or 0)
+            with self.lock:
+                if self.p["current"]:
+                    self.p["current"]["size"] = total
+            got = 0
+            first = b""
+            with open(part, "wb") as f:
+                for chunk in r.iter_content(64 * 1024):
+                    if self.stop.is_set():
+                        raise InterruptedError
+                    if not self.unpaused.is_set():
+                        if not self._pause_point():
                             raise InterruptedError
-                        if not self.unpaused.is_set():
-                            if not self._pause_point():
-                                raise InterruptedError
-                        if not chunk:
-                            continue
-                        if not first:
-                            first = chunk[:2]
-                        f.write(chunk)
-                        got += len(chunk)
-                        now = time.time()
-                        self._speed_samples.append((now, len(chunk)))
-                        with self.lock:
-                            if self.p["current"]:
-                                self.p["current"]["got"] = got
-                            span = now - self._speed_samples[0][0]
-                            if span > 0.5:
-                                self.p["speed"] = sum(n for _, n in self._speed_samples) / span
-                if got < 1000 or first != b"PK":
-                    part.unlink(missing_ok=True)
-                    return "not an .osz", None
-                return "ok", filename_from_headers(r, sid)
+                    if not chunk:
+                        continue
+                    if not first:
+                        first = chunk[:2]
+                    f.write(chunk)
+                    got += len(chunk)
+                    now = time.time()
+                    self._speed_samples.append((now, len(chunk)))
+                    with self.lock:
+                        if self.p["current"]:
+                            self.p["current"]["got"] = got
+                        span = now - self._speed_samples[0][0]
+                        if span > 0.5:
+                            self.p["speed"] = sum(n for _, n in self._speed_samples) / span
+            if got < 1000 or first != b"PK":
+                part.unlink(missing_ok=True)
+                return "not an .osz", None
+            return "ok", filename_from_headers(r, sid)
         except InterruptedError:
             part.unlink(missing_ok=True)
             return "cancelled", None
         except (requests.RequestException, OSError) as e:
             part.unlink(missing_ok=True)
+            if self.stop.is_set():
+                return "cancelled", None
             return f"network: {type(e).__name__}", None
+        finally:
+            if r is not None:
+                with self.lock:
+                    if self._active_resp is r:
+                        self._active_resp = None
+                try:
+                    r.close()
+                except Exception:
+                    pass
