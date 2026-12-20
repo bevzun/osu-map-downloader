@@ -85,6 +85,7 @@
     expanded: new Map(),
     playerStyle: null,
     autoCollection: false,
+    useOsuDirect: false,
     colInfo: null,
     lastAutoCol: null,
     checkUpdates: true,
@@ -1582,6 +1583,30 @@
         }
       });
       badges.appendChild(osuBtn);
+    } else if (state.useOsuDirect && Number(item.id) > 0) {
+      const directBtn = document.createElement("button");
+      directBtn.type = "button";
+      directBtn.className = "direct-dl-btn";
+      directBtn.textContent = `⬇ ${t("dl_direct_btn")}`;
+      directBtn.title = t("dl_direct_hint");
+      directBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (api() && typeof api().open_osu_direct === "function") {
+          const diffs = item.diffs || [];
+          const best = diffs.find((d) => Number(d.id) > 0);
+          const res = await api().open_osu_direct(item.id, best ? best.id : null);
+          if (res && res.ok) {
+            directBtn.textContent = `✔ ${t("dl_direct_sent")}`;
+            directBtn.classList.add("sent");
+            clearTimeout(directBtn._t);
+            directBtn._t = setTimeout(() => {
+              directBtn.textContent = `⬇ ${t("dl_direct_btn")}`;
+              directBtn.classList.remove("sent");
+            }, 1800);
+          }
+        }
+      });
+      badges.appendChild(directBtn);
     }
 
     const expBtn = document.createElement("button");
@@ -2341,6 +2366,14 @@
       state.autoCollection = $("#optAutoCollection").checked;
       await api().set_auto_collection(state.autoCollection);
     });
+    const odOpt = $("#optOsuDirect");
+    if (odOpt) {
+      odOpt.addEventListener("change", async () => {
+        state.useOsuDirect = odOpt.checked;
+        await api().set_use_osu_direct(state.useOsuDirect);
+        rerenderListItems();
+      });
+    }
     $("#sort").addEventListener("change", () => {
       state.lastFilterInputAt = Date.now();
       refreshQuery(true);
@@ -2655,6 +2688,9 @@
     state.playerStyle = info.player_style || null;
     state.autoCollection = Boolean(info.auto_collection);
     $("#optAutoCollection").checked = state.autoCollection;
+    state.useOsuDirect = Boolean(info.use_osu_direct);
+    const odEl = $("#optOsuDirect");
+    if (odEl) odEl.checked = state.useOsuDirect;
     state.checkUpdates = info.check_updates !== false;
     $("#optCheckUpdates").checked = state.checkUpdates;
 

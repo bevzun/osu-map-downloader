@@ -2,17 +2,68 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import sys
 import threading
 import time
+import webbrowser
 from collections import deque
 from pathlib import Path
 
 import requests
 
+from .collections import is_osu_running
 from .net import MIRRORS, filename_from_headers, limiter_for, retry_after, session
-from .paths import data_dir
+from .paths import data_dir, has_osu_protocol
 
 MAX_FAILS = 3  # after this many failed runs a set is skipped (can be reset in the UI)
+_OSU_URI_RE = re.compile(r"^osu://[bs]/\d+$")
+
+
+def open_osu_uri(uri: str) -> bool:
+    """Open a validated osu://b/<id> or osu://s/<id> link via the registered OS handler."""
+    u = str(uri or "").strip()
+    if not _OSU_URI_RE.fullmatch(u):
+        return False
+    try:
+        if sys.platform == "win32":
+            os.startfile(u)
+        else:
+            webbrowser.open(u)
+        return True
+    except OSError:
+        return False
+
+
+def is_set_present_in_songs(folder: Path, sid: int) -> bool:
+    """Return True when beatmapset `sid` exists in Songs/ as an imported folder or .osz archive."""
+    if sid <= 0 or not folder.is_dir():
+        return False
+    sid_str = str(sid)
+    prefix = f"{sid_str} "
+    osz_re = re.compile(rf"^n?{sid}(?:\D|$)")
+    try:
+        with os.scandir(folder) as it:
+            for e in it:
+                name = e.name
+                low = name.lower()
+                if e.is_file() and low.endswith(".osz") and not low.endswith(".osz.part") and osz_re.match(name):
+                    try:
+                        if e.stat().st_size > 100:
+                            return True
+                    except OSError:
+                        continue
+                elif e.is_dir() and (name == sid_str or name.startswith(prefix)):
+                    try:
+                        with os.scandir(e.path) as sub:
+                            if any(se.is_file() and se.name.lower().endswith(".osu") for se in sub):
+                                return True
+                    except OSError:
+                        continue
+    except OSError:
+        return False
+    return False
 
 
 class DownloadState:
@@ -58,6 +109,8 @@ class Downloader:
         self.on_done = None
         self._items: list[dict] = []
         self._queued_ids: set[int] = set()
+        self._osu_direct_timeout = 45.0
+        self._osu_direct_pace = 1.2
         self._reset_progress()
 
     def _reset_progress(self):
@@ -72,7 +125,18 @@ class Downloader:
         self._speed_samples: deque = deque(maxlen=50)
 
     # ---------- public API
-    def start(self, items: list[dict], folder: str, video: bool, est_bytes: int, on_ok=None, on_done=None):
+    def start(
+        self,
+        items: list[dict],
+        folder: str,
+        video: bool,
+        est_bytes: int,
+        on_ok=None,
+        on_done=None,
+        use_osu_direct: bool = False,
+        osu_direct_timeout: float = 45.0,
+        osu_direct_pace: float = 1.2,
+    ):
         with self.lock:
             if self.thread and self.thread.is_alive():
                 return False
@@ -81,10 +145,16 @@ class Downloader:
             self._reset_progress()
             self._items = [dict(it) for it in items]
             self._queued_ids = {int(it["id"]) for it in self._items if it.get("id") is not None}
+            self._osu_direct_timeout = max(0.05, float(osu_direct_timeout))
+            self._osu_direct_pace = max(0.0, float(osu_direct_pace))
             self.stop.clear()
             self.unpaused.set()
             self.p.update(running=True, total=len(self._items), bytes_total=est_bytes, started=time.time())
-            self.thread = threading.Thread(target=self._run, args=(Path(folder), video), daemon=True)
+            self.thread = threading.Thread(
+                target=self._run,
+                args=(Path(folder), video, bool(use_osu_direct)),
+                daemon=True,
+            )
             self.thread.start()
             return True
 
@@ -159,10 +229,34 @@ class Downloader:
                 return False
         return not self.stop.is_set()
 
-    def _run(self, folder: Path, video: bool):
+    def _download_via_osu_direct(self, sid: int, bid: int, title: str, folder: Path) -> str:
+        uri = f"osu://b/{bid}" if bid > 0 else f"osu://s/{sid}"
+        with self.lock:
+            self.p["current"] = {"id": sid, "title": title, "mirror": f"osu!direct ({uri})", "got": 0, "size": 0}
+        if not open_osu_uri(uri):
+            return "fallback"
+        deadline = time.time() + self._osu_direct_timeout
+        while True:
+            if not self._pause_point():
+                return "cancelled"
+            if is_set_present_in_songs(folder, sid):
+                self.p["ok"] += 1
+                self._log("ok", sid, title, f"osu!direct · {uri}")
+                if self._osu_direct_pace > 0 and self.stop.wait(self._osu_direct_pace):
+                    return "cancelled"
+                return "ok"
+            rem = deadline - time.time()
+            if rem <= 0:
+                return "timeout"
+            if self.stop.wait(min(0.5, max(0.05, rem))):
+                return "cancelled"
+
+    def _run(self, folder: Path, video: bool, use_osu_direct: bool = False):
         folder.mkdir(parents=True, exist_ok=True)
         cool: dict[str, float] = {}
         ok_ids: list[int] = []
+        direct_active = bool(use_osu_direct)
+        direct_timeouts = 0
         try:
             idx = 0
             while True:
@@ -175,7 +269,22 @@ class Downloader:
                     idx += 1
                     self.p["index"] = idx
                 sid, title = it["id"], it.get("title", "")
-                result = self._download_one(sid, title, folder, video, cool)
+                bid = int(it.get("bid") or 0)
+                result = None
+                if direct_active and has_osu_protocol() and is_osu_running():
+                    dres = self._download_via_osu_direct(sid, bid, title, folder)
+                    if dres == "cancelled":
+                        break
+                    if dres == "ok":
+                        direct_timeouts = 0
+                        result = "ok"
+                    else:
+                        direct_timeouts += 1
+                        if direct_timeouts >= 3:
+                            direct_active = False
+                            self._log("fail", sid, title, "osu!direct timeout → mirrors")
+                if result is None:
+                    result = self._download_one(sid, title, folder, video, cool)
                 if result == "cancelled":
                     break
                 if result == "ok":

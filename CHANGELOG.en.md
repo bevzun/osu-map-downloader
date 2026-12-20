@@ -6,6 +6,16 @@ All notable changes to **osu! Map Downloader** are documented in this file.
 
 ---
 
+## [v0.4.8] — 2026-12-20
+
+### Added
+- **Optional osu!direct (`osu://b/...`) downloads:**
+  - Added a **«Download via osu!direct»** toggle for osu!supporter users: when osu! is running and the `osu://` protocol is registered, the downloader triggers `osu://b/<beatmap_id>` in-game and watches `Songs/` for the imported map.
+  - Automatic fallback to community mirrors whenever osu! is closed, the protocol is unavailable, or a map times out (after 3 consecutive timeouts, the rest of the queue switches automatically to mirrors).
+  - Shows a one-click **`⬇ osu!direct`** button on downloadable map cards when the toggle is enabled.
+
+---
+
 ## [v0.4.7] — 2026-12-16
 
 ### Added

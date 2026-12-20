@@ -813,7 +813,15 @@ class Library:
                     and s["id"] not in blocked and not (f["skip_have"] and s["id"] in have)]
             todo.sort(key=lambda s: (-s.get("plays", 0), s["id"]))
             total = sum(self.set_size(s, f["video"])[0] for s in todo)
-            return [{"id": s["id"], "title": f"{s['artist']} - {s['title']}"} for s in todo], total, f
+
+            def _pick_bid(s: dict) -> int:
+                diffs = [d for d in (s.get("diffs") or []) if int(d.get("id") or 0) > 0]
+                if not diffs:
+                    return 0
+                best = max(diffs, key=lambda d: (int(d.get("p") or 0), float(d.get("sr") or 0)))
+                return int(best.get("id") or 0)
+
+            return [{"id": s["id"], "bid": _pick_bid(s), "title": f"{s['artist']} - {s['title']}"} for s in todo], total, f
 
     def collection_specs(
         self,

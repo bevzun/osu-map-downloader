@@ -27,7 +27,7 @@ from core.beatmap_features import (  # noqa: E402
     extract_features_and_style,
 )
 from core.collections import collection_db_path, is_osu_running, read_collection_db, update_osu_collection  # noqa: E402
-from core.downloader import Downloader, DownloadState  # noqa: E402
+from core.downloader import Downloader, DownloadState, open_osu_uri  # noqa: E402
 from core.library import Library, MetaCache, read_json_gz, write_json_gz  # noqa: E402
 from core.local_library import osu_db_path, scan_local_sets  # noqa: E402
 from core.osu_api import ApiError, OsuApi  # noqa: E402
@@ -42,6 +42,7 @@ from core.paths import (  # noqa: E402
     data_dir,
     detect_osu_stable_exe,
     detect_songs_dir,
+    has_osu_protocol,
     is_compiled,
     resource_dir,
 )
@@ -579,6 +580,8 @@ class Api:
             "last_player": self._settings.get("last_player", ""),
             "filters": self._settings.get("filters"),
             "auto_collection": bool(self._settings.get("auto_collection", False)),
+            "use_osu_direct": bool(self._settings.get("use_osu_direct", False)),
+            "osu_protocol_ok": has_osu_protocol(),
             "check_updates": bool(self._settings.get("check_updates", True)),
             "skipped_version": self._settings.get("skipped_version", ""),
             "source": self._lib.source,
@@ -597,6 +600,33 @@ class Api:
     def set_auto_collection(self, enabled):
         self._settings.set(auto_collection=bool(enabled))
         return True
+
+    def set_use_osu_direct(self, enabled):
+        self._settings.set(use_osu_direct=bool(enabled))
+        return True
+
+    def open_osu_direct(self, set_id, beatmap_id=None):
+        """Open osu://b/<beatmap_id> (or osu://s/<set_id>) to trigger osu!direct in-game."""
+        try:
+            sid = int(set_id or 0)
+            bid = int(beatmap_id or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "invalid_id"}
+        if bid <= 0 and sid > 0:
+            snap = self._find_set_snapshot(sid, prefer_local=False)
+            if snap:
+                diffs = [d for d in (snap.get("diffs") or []) if int(d.get("id") or 0) > 0]
+                if diffs:
+                    best = max(diffs, key=lambda d: (int(d.get("p") or 0), float(d.get("sr") or 0)))
+                    bid = int(best.get("id") or 0)
+        if bid <= 0 and sid <= 0:
+            return {"ok": False, "error": "invalid_id"}
+        if not has_osu_protocol():
+            return {"ok": False, "error": "no_protocol"}
+        uri = f"osu://b/{bid}" if bid > 0 else f"osu://s/{sid}"
+        if not open_osu_uri(uri):
+            return {"ok": False, "error": "open_failed"}
+        return {"ok": True, "uri": uri, "osu_running": is_osu_running()}
 
     def set_check_updates(self, enabled):
         self._settings.set(check_updates=bool(enabled))
@@ -1599,7 +1629,15 @@ class Api:
                 d, col_name, target_specs, only_matching=True, replace=False
             )
 
-        ok = self._dl.start(items, d, f["video"], total, on_ok=on_ok, on_done=on_done)
+        ok = self._dl.start(
+            items,
+            d,
+            f["video"],
+            total,
+            on_ok=on_ok,
+            on_done=on_done,
+            use_osu_direct=bool(self._settings.get("use_osu_direct", False)),
+        )
         return {"ok": ok, "count": len(items)}
 
     def enqueue_download(self, filters):

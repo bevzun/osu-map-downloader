@@ -7,7 +7,7 @@ from pathlib import Path
 
 APP_NAME = "OsuMapDownloader"
 APP_TITLE = "osu! Map Downloader"
-APP_VERSION = "0.4.7"
+APP_VERSION = "0.4.8"
 APP_AUTHOR = "bevzun"
 APP_REPO_URL = "https://github.com/bevzun/osu-map-downloader"
 APP_CHANGELOG_URLS = {
@@ -99,3 +99,22 @@ def detect_osu_stable_exe(songs_dir: str | Path | None = None) -> Path | None:
         if c.is_file() and not _is_osu_lazer_dir(c.parent):
             return c
     return None
+
+
+def has_osu_protocol() -> bool:
+    """Return True when the osu:// URI scheme is registered on Windows."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+    except ImportError:
+        return False
+    for key in (r"osu\shell\open\command", r"osu!\shell\open\command"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, key) as k:
+                cmd, _ = winreg.QueryValueEx(k, "")
+            if str(cmd or "").strip():
+                return True
+        except OSError:
+            continue
+    return False

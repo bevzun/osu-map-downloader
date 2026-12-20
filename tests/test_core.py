@@ -642,6 +642,84 @@ class TestDownloaderAndState(unittest.TestCase):
         self.assertEqual(done_ids, [1001, 1002])
         self.assertFalse(self.dl.is_running())
 
+    def test_osu_direct_download_and_fallback_to_mirrors(self):
+        # 1. osu!direct succeeds when protocol registered & osu! running & folder appears
+        opened_uris: list[str] = []
+        ok_ids: list[int] = []
+        done_evt = threading.Event()
+
+        def _fake_open(uri: str) -> bool:
+            opened_uris.append(uri)
+            d = self.songs_path / "103 Map"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "diff.osu").write_text("osu file format v14\n", encoding="utf-8")
+            return True
+
+        with mock.patch.object(downloader, "has_osu_protocol", return_value=True), \
+             mock.patch.object(downloader, "is_osu_running", return_value=True), \
+             mock.patch.object(downloader, "open_osu_uri", side_effect=_fake_open), \
+             mock.patch.object(self.dl, "_fetch") as m_fetch:
+            self.dl.start(
+                [{"id": 103, "bid": 1031, "title": "Direct Map"}],
+                str(self.songs_path),
+                True,
+                1000,
+                on_ok=ok_ids.append,
+                on_done=lambda _ids, _c: done_evt.set(),
+                use_osu_direct=True,
+                osu_direct_timeout=2.0,
+                osu_direct_pace=0.0,
+            )
+            self.assertTrue(done_evt.wait(timeout=4))
+            self.dl.thread.join(timeout=2)
+
+        self.assertEqual(opened_uris, ["osu://b/1031"])
+        self.assertEqual(ok_ids, [103])
+        self.assertEqual(self.dl.progress()["ok"], 1)
+        m_fetch.assert_not_called()
+
+        # 2. Fallback to mirrors when osu! is not running
+        done_evt2 = threading.Event()
+        with mock.patch.object(downloader, "has_osu_protocol", return_value=True), \
+             mock.patch.object(downloader, "is_osu_running", return_value=False), \
+             mock.patch.object(downloader, "open_osu_uri") as m_open, \
+             mock.patch.object(self.dl, "_download_one", return_value="ok") as m_dl_one:
+            self.dl.start(
+                [{"id": 204, "bid": 2041, "title": "Mirror Fallback"}],
+                str(self.songs_path),
+                True,
+                1000,
+                on_done=lambda _ids, _c: done_evt2.set(),
+                use_osu_direct=True,
+                osu_direct_timeout=0.1,
+                osu_direct_pace=0.0,
+            )
+            self.assertTrue(done_evt2.wait(timeout=4))
+            self.dl.thread.join(timeout=2)
+        m_open.assert_not_called()
+        m_dl_one.assert_called_once()
+
+        # 3. Fallback to mirrors on timeout when nothing appears in Songs/
+        done_evt3 = threading.Event()
+        with mock.patch.object(downloader, "has_osu_protocol", return_value=True), \
+             mock.patch.object(downloader, "is_osu_running", return_value=True), \
+             mock.patch.object(downloader, "open_osu_uri", return_value=True) as m_open3, \
+             mock.patch.object(self.dl, "_download_one", return_value="ok") as m_dl_one3:
+            self.dl.start(
+                [{"id": 305, "bid": 3051, "title": "Timeout Fallback"}],
+                str(self.songs_path),
+                True,
+                1000,
+                on_done=lambda _ids, _c: done_evt3.set(),
+                use_osu_direct=True,
+                osu_direct_timeout=0.1,
+                osu_direct_pace=0.0,
+            )
+            self.assertTrue(done_evt3.wait(timeout=4))
+            self.dl.thread.join(timeout=2)
+        m_open3.assert_called_once_with("osu://b/3051")
+        m_dl_one3.assert_called_once()
+
 
 class TestOsuApi(unittest.TestCase):
     def test_user_url_and_handle_parsing(self):
@@ -1033,6 +1111,23 @@ class TestMainApi(unittest.TestCase):
         self.assertEqual(len(det["diffs"]), 1)
         self.assertEqual(det["diffs"][0]["v"], "PracticeDiff")
         self.assertEqual(det["diffs"][0]["error"], "")
+
+    def test_osu_direct_setting_and_open_uri(self):
+        self.assertFalse(self.api.init()["use_osu_direct"])
+        self.assertTrue(self.api.set_use_osu_direct(True))
+        self.assertTrue(self.api.init()["use_osu_direct"])
+
+        self.api._lib.sets[103]["diffs"][0]["id"] = 5441873
+        with mock.patch.object(main, "has_osu_protocol", return_value=True), \
+             mock.patch.object(main, "is_osu_running", return_value=True), \
+             mock.patch.object(main, "open_osu_uri", return_value=True) as m_open:
+            res = self.api.open_osu_direct(103, None)
+        self.assertEqual(res, {"ok": True, "uri": "osu://b/5441873", "osu_running": True})
+        m_open.assert_called_once_with("osu://b/5441873")
+
+        with mock.patch.object(main, "has_osu_protocol", return_value=False):
+            res_no_proto = self.api.open_osu_direct(103, 5441873)
+        self.assertEqual(res_no_proto, {"ok": False, "error": "no_protocol"})
 
     def test_detect_osu_stable_exe_skips_lazer(self):
         with tempfile.TemporaryDirectory() as td:
